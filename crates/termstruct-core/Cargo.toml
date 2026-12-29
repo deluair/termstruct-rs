@@ -1,0 +1,10 @@
+[package]
+name = "termstruct-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Core zero-dependency affine term structure models (ACM, JSZ, Vasicek, CIR) in pure base Rust."
+
+[dependencies]

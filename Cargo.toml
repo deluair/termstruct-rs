@@ -1,0 +1,19 @@
+[workspace]
+members = [
+    "crates/termstruct-core",
+    "crates/termstruct-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Md Deluair Hossen"]
+repository = "https://github.com/deluair/termstruct-rs"
+description = "Pure base-Rust affine term structure models: ACM (2013), JSZ (2011), Vasicek (1977), and CIR (1985)."
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
