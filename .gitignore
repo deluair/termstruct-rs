@@ -1,4 +1,5 @@
 /target
+benchmarks/data/
 benchmarks/data/*.csv
 *.log
 .prompts/
