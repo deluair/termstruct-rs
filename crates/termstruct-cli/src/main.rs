@@ -1083,7 +1083,7 @@ fn run_bench_once(
     panel: &YieldPanel,
     opts: &CliOpts,
     nyfed_ref: Option<&termstruct_core::io::NyFedAcmDataset>,
-) -> Result<JsonValue, TermstructError> {
+) -> Result<(JsonValue, Option<[f64; 4]>), TermstructError> {
     match opts.model.as_str() {
         "acm" => {
             let res = fit_acm_with_opts(panel, opts)?;
@@ -1107,48 +1107,79 @@ fn run_bench_once(
                     ));
                 }
             }
-            Ok(json)
+            Ok((json, None))
         }
         "jsz" => {
             let res = fit_jsz_with_opts(panel, opts)?;
-            jsz_to_detailed_json(panel, &res, false)
+            Ok((jsz_to_detailed_json(panel, &res, false)?, None))
         }
         "vasicek" => {
             let res = fit_vasicek_with_opts(panel, opts)?;
-            vasicek_to_detailed_json(panel, &res, false)
+            Ok((vasicek_to_detailed_json(panel, &res, false)?, None))
         }
         "cir" => {
             let res = fit_cir_with_opts(panel, opts)?;
-            cir_to_detailed_json(panel, &res, false)
+            Ok((cir_to_detailed_json(panel, &res, false)?, None))
         }
         "all" => {
+            let t_acm = Instant::now();
             let acm_res = fit_acm_with_opts(panel, opts)?;
+            let acm_ms = t_acm.elapsed().as_secs_f64() * 1000.0;
+
+            let t_jsz = Instant::now();
             let jsz_res = fit_jsz_with_opts(panel, opts)?;
+            let jsz_ms = t_jsz.elapsed().as_secs_f64() * 1000.0;
+
+            let t_vas = Instant::now();
             let vas_res = fit_vasicek_with_opts(panel, opts)?;
+            let vas_ms = t_vas.elapsed().as_secs_f64() * 1000.0;
+
+            let t_cir = Instant::now();
             let cir_res = fit_cir_with_opts(panel, opts)?;
-            Ok(JsonValue::Object(vec![
-                (
-                    "acm_yield_rmse".into(),
-                    JsonValue::Float(acm_res.yield_rmse),
-                ),
-                (
-                    "jsz_total_log_lik".into(),
-                    JsonValue::Float(jsz_res.likelihood.total_log_lik),
-                ),
-                (
-                    "vasicek_log_lik".into(),
-                    JsonValue::Float(vas_res.kalman.log_lik),
-                ),
-                (
-                    "cir_log_lik".into(),
-                    JsonValue::Float(cir_res.kalman.log_lik),
-                ),
-            ]))
+            let cir_ms = t_cir.elapsed().as_secs_f64() * 1000.0;
+
+            Ok((
+                JsonValue::Object(vec![
+                    (
+                        "acm_yield_rmse".into(),
+                        JsonValue::Float(acm_res.yield_rmse),
+                    ),
+                    (
+                        "jsz_total_log_lik".into(),
+                        JsonValue::Float(jsz_res.likelihood.total_log_lik),
+                    ),
+                    (
+                        "vasicek_log_lik".into(),
+                        JsonValue::Float(vas_res.kalman.log_lik),
+                    ),
+                    (
+                        "cir_log_lik".into(),
+                        JsonValue::Float(cir_res.kalman.log_lik),
+                    ),
+                ]),
+                Some([acm_ms, jsz_ms, vas_ms, cir_ms]),
+            ))
         }
         other => Err(TermstructError::InvalidInput(format!(
             "unsupported --model '{other}' (expected acm, jsz, vasicek, cir, or all)"
         ))),
     }
+}
+
+fn run_bench_warm_median(
+    panel: &YieldPanel,
+    opts: &CliOpts,
+    nyfed_ref: Option<&termstruct_core::io::NyFedAcmDataset>,
+) -> Result<f64, TermstructError> {
+    // Discard one cold warmup pass inside the alternate thread count measurement
+    let _ = run_bench_once(panel, opts, nyfed_ref)?;
+    let mut warm_runs_ms = Vec::with_capacity(opts.runs);
+    for _ in 0..opts.runs {
+        let t_w = Instant::now();
+        let _ = run_bench_once(panel, opts, nyfed_ref)?;
+        warm_runs_ms.push(t_w.elapsed().as_secs_f64() * 1000.0);
+    }
+    Ok(compute_median(&warm_runs_ms))
 }
 
 fn run_bench(opts: &CliOpts) -> Result<(), TermstructError> {
@@ -1160,16 +1191,30 @@ fn run_bench(opts: &CliOpts) -> Result<(), TermstructError> {
 
     // Cold estimation run
     let t_cold = Instant::now();
-    let mut last_estimates = run_bench_once(panel, opts, ds.nyfed_reference.as_ref())?;
+    let (mut last_estimates, _) = run_bench_once(panel, opts, ds.nyfed_reference.as_ref())?;
     let cold_fit_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
     let cold_e2e_ms = cold_load_ms + cold_fit_ms;
 
-    // Warm runs
+    // Warm runs for requested thread count
     let mut warm_runs_ms = Vec::with_capacity(opts.runs);
+    let mut model_ms: [Vec<f64>; 4] = [
+        Vec::with_capacity(opts.runs),
+        Vec::with_capacity(opts.runs),
+        Vec::with_capacity(opts.runs),
+        Vec::with_capacity(opts.runs),
+    ];
+    let mut saw_per_model = false;
     for _ in 0..opts.runs {
         let t_w = Instant::now();
-        last_estimates = run_bench_once(panel, opts, ds.nyfed_reference.as_ref())?;
+        let (est, pm_opt) = run_bench_once(panel, opts, ds.nyfed_reference.as_ref())?;
         warm_runs_ms.push(t_w.elapsed().as_secs_f64() * 1000.0);
+        if let Some(pm) = pm_opt {
+            saw_per_model = true;
+            for (acc, v) in model_ms.iter_mut().zip(pm.iter()) {
+                acc.push(*v);
+            }
+        }
+        last_estimates = est;
     }
 
     let median_ms = compute_median(&warm_runs_ms);
@@ -1180,7 +1225,28 @@ fn run_bench(opts: &CliOpts) -> Result<(), TermstructError> {
         .fold(f64::NEG_INFINITY, f64::max);
     let mean_ms = warm_runs_ms.iter().sum::<f64>() / (warm_runs_ms.len() as f64);
 
-    let out = JsonValue::Object(vec![
+    // Thread scaling comparison: 1 thread vs N threads
+    let n_threads_avail = resolve_threads(0, 1024);
+    let (threads_1_ms, threads_n, threads_n_ms) = if threads_effective == 1 && n_threads_avail > 1 {
+        let mut opts_tn = opts.clone();
+        opts_tn.threads = n_threads_avail;
+        let tn_med = run_bench_warm_median(panel, &opts_tn, ds.nyfed_reference.as_ref())?;
+        (median_ms, n_threads_avail, tn_med)
+    } else if threads_effective > 1 {
+        let mut opts_t1 = opts.clone();
+        opts_t1.threads = 1;
+        let t1_med = run_bench_warm_median(panel, &opts_t1, ds.nyfed_reference.as_ref())?;
+        (t1_med, threads_effective, median_ms)
+    } else {
+        (median_ms, 1, median_ms)
+    };
+    let scaling_speedup = if threads_n_ms > 0.0 {
+        threads_1_ms / threads_n_ms
+    } else {
+        1.0
+    };
+
+    let mut fields = vec![
         ("command".into(), JsonValue::Str("bench".into())),
         ("version".into(), JsonValue::Str(VERSION.into())),
         ("model".into(), JsonValue::Str(opts.model.clone())),
@@ -1210,13 +1276,43 @@ fn run_bench(opts: &CliOpts) -> Result<(), TermstructError> {
             JsonValue::from_f64_slice(&warm_runs_ms),
         ),
         ("median_ms".into(), JsonValue::Float(median_ms)),
+        ("scale_ms_median".into(), JsonValue::Float(median_ms)),
         ("min_ms".into(), JsonValue::Float(min_ms)),
         ("max_ms".into(), JsonValue::Float(max_ms)),
         ("mean_ms".into(), JsonValue::Float(mean_ms)),
-        ("estimates".into(), last_estimates),
-    ]);
+        (
+            "threads_scaling".into(),
+            JsonValue::Object(vec![
+                ("threads_1_ms".into(), JsonValue::Float(threads_1_ms)),
+                ("threads_n".into(), JsonValue::Int(threads_n as i64)),
+                ("threads_n_ms".into(), JsonValue::Float(threads_n_ms)),
+                ("speedup_x".into(), JsonValue::Float(scaling_speedup)),
+            ]),
+        ),
+    ];
 
-    write_and_print_json(&out, opts.output.as_deref(), opts.pretty)
+    if saw_per_model {
+        fields.push((
+            "per_model_median_ms".into(),
+            JsonValue::Object(vec![
+                ("acm".into(), JsonValue::Float(compute_median(&model_ms[0]))),
+                ("jsz".into(), JsonValue::Float(compute_median(&model_ms[1]))),
+                (
+                    "vasicek".into(),
+                    JsonValue::Float(compute_median(&model_ms[2])),
+                ),
+                ("cir".into(), JsonValue::Float(compute_median(&model_ms[3]))),
+            ]),
+        ));
+    }
+
+    fields.push(("estimates".into(), last_estimates));
+
+    write_and_print_json(
+        &JsonValue::Object(fields),
+        opts.output.as_deref(),
+        opts.pretty,
+    )
 }
 
 fn simulate_demo_panel() -> Result<YieldPanel, TermstructError> {

@@ -12,13 +12,11 @@ use std::f64::consts::PI;
 use crate::data::{extract_pca, PcaConfig, PcaResult, TermPremiaDecomposition, YieldPanel};
 use crate::error::{Result, TermstructError};
 use crate::linalg::{
-    axpy_unrolled, dot, dot_blocked_compensated, dot_unrolled, normal_sf, resolve_threads,
-    Cholesky, KahanSum, Lu, Matrix, Qr,
+    axpy_unrolled, dot, dot_blocked_compensated, dot_unrolled, fmadd, invert_lower_triangular_into,
+    matmul_3x3_into, matvec_3x3, normal_sf, resolve_threads, Cholesky, KahanSum, Lu, LuWorkspace,
+    Matrix, Qr,
 };
-use crate::optim::{
-    minimize_bfgs_into, numerical_hessian_sum_parallel, BfgsConfig, NumericalHessianConfig,
-    OptimizationStatus,
-};
+use crate::optim::{minimize_bfgs_into, BfgsConfig, NumericalHessianConfig, OptimizationStatus};
 
 /// Cross-sectional measurement-error degree-of-freedom convention in `L_Q`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,8 +327,6 @@ struct RiccatiCore {
     b_w: Matrix,       // K x K
     b_w_inv: Matrix,   // K x K
     a_w: Vec<f64>,     // K
-    b_p_obs: Matrix,   // M x K = B_X * B_W^{-1}
-    a_p_obs: Vec<f64>, // M = (I_M - B_P W) a_X
     omega_x: Matrix,   // K x K = B_W^{-1} Omega_P B_W^{-T}
 }
 
@@ -461,10 +457,6 @@ fn evaluate_riccati_core(
         a_x_obs.push(scale * a_x_all[n_per]);
     }
     let a_w = weights.matvec(&a_x_obs)?;
-    let mut a_p_obs = Vec::with_capacity(m);
-    for i in 0..m {
-        a_p_obs.push(k_inf_q_used * g1[i] + g0[i]);
-    }
 
     Ok(RiccatiCore {
         b_x_all,
@@ -472,8 +464,6 @@ fn evaluate_riccati_core(
         b_w,
         b_w_inv,
         a_w,
-        b_p_obs,
-        a_p_obs,
         omega_x,
     })
 }
@@ -494,6 +484,7 @@ struct JszEvalWorkspace {
     a_x_obs: Vec<f64>,       // m
     a_p_obs: Vec<f64>,       // m
     d_neg_lq_da_p: Vec<f64>, // m
+    d_a: Vec<f64>,           // m
     da_x_obs: Vec<f64>,      // m
     da_p: Vec<f64>,          // m
     q_tilde: Vec<f64>,       // m
@@ -505,14 +496,23 @@ struct JszEvalWorkspace {
     d_ox_buf: Vec<f64>,      // k * k
     b_x_obs: Matrix,         // m x k
     b_w: Matrix,             // k x k
+    b_w_inv: Matrix,         // k x k
     b_p_obs: Matrix,         // m x k
     bp_t: Matrix,            // k x m
-    fitted: Matrix,          // t_trans x m
+    d_b: Matrix,             // m x k
+    d_b_spp: Matrix,         // m x k
     d_neg_lq_db_p: Matrix,   // m x k
     omega_p: Matrix,         // k x k
     l_p_t: Matrix,           // k x k
+    lp_inv: Matrix,          // k x k
+    lp_inv_t: Matrix,        // k x k
+    op_inv: Matrix,          // k x k
     bw_inv_t: Matrix,        // k x k
     tmp_kk: Matrix,          // k x k
+    tmp_kk2: Matrix,         // k x k
+    d_ox_mat: Matrix,        // k x k
+    d_lq_dl: Matrix,         // k x k
+    sandwich_l: Matrix,      // k x k
     omega_x: Matrix,         // k x k
     db_x_obs: Matrix,        // m x k
     db_w: Matrix,            // k x k
@@ -522,10 +522,11 @@ struct JszEvalWorkspace {
     d_omega_x: Matrix,       // k x k
     grad_lambda: Vec<f64>,   // k
     grad_l_p: Matrix,        // k x k
+    lu_ws: LuWorkspace,      // reusable LU / 3x3 cofactor solver
 }
 
 impl JszEvalWorkspace {
-    fn new(k: usize, m: usize, t_trans: usize, n_max: usize) -> Result<Self> {
+    fn new(k: usize, m: usize, n_max: usize) -> Result<Self> {
         Ok(Self {
             b_x_all: vec![0.0; (n_max + 1) * k],
             c1_all: vec![0.0; n_max + 1],
@@ -541,6 +542,7 @@ impl JszEvalWorkspace {
             a_x_obs: vec![0.0; m],
             a_p_obs: vec![0.0; m],
             d_neg_lq_da_p: vec![0.0; m],
+            d_a: vec![0.0; m],
             da_x_obs: vec![0.0; m],
             da_p: vec![0.0; m],
             q_tilde: vec![0.0; m],
@@ -552,14 +554,23 @@ impl JszEvalWorkspace {
             d_ox_buf: vec![0.0; k * k],
             b_x_obs: Matrix::zeros(m, k)?,
             b_w: Matrix::zeros(k, k)?,
+            b_w_inv: Matrix::zeros(k, k)?,
             b_p_obs: Matrix::zeros(m, k)?,
             bp_t: Matrix::zeros(k, m)?,
-            fitted: Matrix::zeros(t_trans, m)?,
+            d_b: Matrix::zeros(m, k)?,
+            d_b_spp: Matrix::zeros(m, k)?,
             d_neg_lq_db_p: Matrix::zeros(m, k)?,
             omega_p: Matrix::zeros(k, k)?,
             l_p_t: Matrix::zeros(k, k)?,
+            lp_inv: Matrix::zeros(k, k)?,
+            lp_inv_t: Matrix::zeros(k, k)?,
+            op_inv: Matrix::zeros(k, k)?,
             bw_inv_t: Matrix::zeros(k, k)?,
             tmp_kk: Matrix::zeros(k, k)?,
+            tmp_kk2: Matrix::zeros(k, k)?,
+            d_ox_mat: Matrix::zeros(k, k)?,
+            d_lq_dl: Matrix::zeros(k, k)?,
+            sandwich_l: Matrix::zeros(k, k)?,
             omega_x: Matrix::zeros(k, k)?,
             db_x_obs: Matrix::zeros(m, k)?,
             db_w: Matrix::zeros(k, k)?,
@@ -569,27 +580,124 @@ impl JszEvalWorkspace {
             d_omega_x: Matrix::zeros(k, k)?,
             grad_lambda: vec![0.0; k],
             grad_l_p: Matrix::zeros(k, k)?,
+            lu_ws: LuWorkspace::new(k),
         })
     }
 }
 
-/// Precomputed panel data for fast JSZ likelihood + exact analytical gradient evaluation.
+/// Precomputed panel data and exact Pythagorean sufficient statistics for O(M K^2)
+/// JSZ likelihood, exact analytical gradient, and observed Fisher Hessian evaluation.
 struct JszLikelihoodContext {
     k: usize,
     m: usize,
     t_trans: usize,
     d_e: f64,
     n_max: usize,
-    dt_years: f64,
     eps_gap: f64,
     obs_mats: Vec<usize>,
-    weights: Matrix,   // K x M
-    weights_t: Matrix, // M x K (precomputed transpose)
-    y_plus: Matrix,    // T x M (rows 1..=T)
-    p_plus: Matrix,    // T x K (rows 1..=T)
+    obs_scales: Vec<f64>, // precomputed -1.0 / (obs_mats[i] * dt_years)
+    weights: Matrix,      // K x M
+    weights_t: Matrix,    // M x K (precomputed transpose)
+    y_plus: Matrix,       // T x M (rows 1..=T; used only for sandwich scores)
+    p_plus: Matrix,       // T x K (rows 1..=T; used only for sandwich scores)
     y_bar_plus: Vec<f64>,
     p_bar_plus: Vec<f64>,
     s_p_hat: Matrix, // K x K = (1/T) U_hat U_hat^T
+    #[allow(dead_code)]
+    chol_s_p: Matrix, // K x K lower Cholesky factor of s_p_hat
+    // Exact Pythagorean sufficient stats:
+    // SSR(a_p, B_p) = rss_perp + T * ||y_bar - a_p - B_p p_bar||^2 + tr((B_hat - B_p) S_pp (B_hat - B_p)^T)
+    b_hat: Matrix, // M x K OLS slopes of Y_+ on [1, P_+]
+    s_pp: Matrix,  // K x K centered Gram matrix P_c^T P_c
+    rss_perp: f64, // ||Y_c - P_c B_hat^T||_F^2 (exact cancellation-free baseline)
+}
+
+impl JszLikelihoodContext {
+    #[allow(clippy::too_many_arguments)]
+    fn from_panel_data(
+        k: usize,
+        m: usize,
+        t_trans: usize,
+        d_e: f64,
+        n_max: usize,
+        dt_years: f64,
+        eps_gap: f64,
+        obs_mats: Vec<usize>,
+        weights: Matrix,
+        y_plus: Matrix,
+        p_plus: Matrix,
+        y_bar_plus: Vec<f64>,
+        p_bar_plus: Vec<f64>,
+        s_p_hat: Matrix,
+        chol_s_p: Matrix,
+    ) -> Result<Self> {
+        let obs_scales: Vec<f64> = obs_mats
+            .iter()
+            .map(|&n_per| -1.0 / ((n_per as f64) * dt_years))
+            .collect();
+        let weights_t = weights.transpose();
+
+        // Build centered design P_c (T x K) and centered yields Y_c (T x M)
+        let p_s = p_plus.as_slice();
+        let y_s = y_plus.as_slice();
+        let mut p_c_data = vec![0.0; t_trans * k];
+        let mut y_c_data = vec![0.0; t_trans * m];
+        for t in 0..t_trans {
+            let p_src = &p_s[t * k..(t + 1) * k];
+            let p_dst = &mut p_c_data[t * k..(t + 1) * k];
+            for j in 0..k {
+                p_dst[j] = p_src[j] - p_bar_plus[j];
+            }
+            let y_src = &y_s[t * m..(t + 1) * m];
+            let y_dst = &mut y_c_data[t * m..(t + 1) * m];
+            for i in 0..m {
+                y_dst[i] = y_src[i] - y_bar_plus[i];
+            }
+        }
+        let p_c = Matrix::from_row_major(t_trans, k, p_c_data)?;
+        let y_c = Matrix::from_row_major(t_trans, m, y_c_data)?;
+
+        // Exact Householder QR OLS slopes B_hat^T (K x M) -> B_hat (M x K)
+        let qr_pc = Qr::decompose(&p_c)?;
+        let b_hat_t = qr_pc.solve_ls_mat(&y_c)?;
+        let b_hat = b_hat_t.transpose();
+
+        // Centered Gram matrix S_pp = P_c^T P_c (K x K)
+        let s_pp = p_c.transpose().matmul(&p_c)?.symmetrize()?;
+
+        // Exact cancellation-free residual sum of squares rss_perp = ||Y_c - P_c B_hat^T||_F^2
+        let y_fit_c = p_c.matmul(&b_hat_t)?;
+        let yc_s = y_c.as_slice();
+        let yf_s = y_fit_c.as_slice();
+        let mut rss_acc = KahanSum::new();
+        for (&yv, &fv) in yc_s.iter().zip(yf_s.iter()) {
+            let r = yv - fv;
+            rss_acc.add(r * r);
+        }
+        let rss_perp = rss_acc.value();
+
+        Ok(Self {
+            k,
+            m,
+            t_trans,
+            d_e,
+            n_max,
+            eps_gap,
+            obs_mats,
+            obs_scales,
+            weights,
+            weights_t,
+            y_plus,
+            p_plus,
+            y_bar_plus,
+            p_bar_plus,
+            s_p_hat,
+            chol_s_p,
+            b_hat,
+            s_pp,
+            rss_perp,
+        })
+    }
 }
 
 struct JszEvalScalars {
@@ -603,16 +711,7 @@ struct JszEvalScalars {
 
 #[inline]
 fn transpose_into(src: &Matrix, dst: &mut Matrix) {
-    let r_dim = src.rows();
-    let c_dim = src.cols();
-    let s = src.as_slice();
-    let d = dst.as_mut_slice();
-    for r in 0..r_dim {
-        let row_off = r * c_dim;
-        for c in 0..c_dim {
-            d[c * r_dim + r] = s[row_off + c];
-        }
-    }
+    src.transpose_into_slice(dst.as_mut_slice());
 }
 
 #[inline]
@@ -658,11 +757,12 @@ impl JszLikelihoodContext {
             }
         }
 
-        // 2. Stack observed B_X (M x K), B_W = W B_X, invert B_W via LU
+        // 2. Stack observed B_X (M x K), B_W = W B_X, invert B_W via zero-alloc LU / 3x3 cofactor
         {
             let bx_dst = ws.b_x_obs.as_mut_slice();
-            for (i, &n_per) in self.obs_mats.iter().enumerate() {
-                let scale = -1.0 / ((n_per as f64) * self.dt_years);
+            for (i, (&n_per, &scale)) in
+                self.obs_mats.iter().zip(self.obs_scales.iter()).enumerate()
+            {
                 let src_row = &ws.b_x_all[n_per * k..(n_per + 1) * k];
                 let dst_row = &mut bx_dst[i * k..(i + 1) * k];
                 for j in 0..k {
@@ -671,34 +771,63 @@ impl JszLikelihoodContext {
             }
         }
         self.weights.matmul_into(&ws.b_x_obs, &mut ws.b_w)?;
-        let lu_bw = Lu::decompose(&ws.b_w)?;
-        let det_bw = lu_bw.det()?;
+        let det_bw = ws.lu_ws.det_and_inverse_into(
+            &ws.b_w,
+            &mut ws.b_w_inv,
+            "jsz::eval_structural_ws (B_W)",
+        )?;
         if !det_bw.is_finite() || det_bw.abs() < 1e-14 {
             return Err(TermstructError::SingularMatrix {
                 context: "jsz::eval_structural_ws (B_W)".into(),
                 pivot: det_bw,
             });
         }
-        let b_w_inv = lu_bw.inverse()?;
-        ws.b_x_obs.matmul_into(&b_w_inv, &mut ws.b_p_obs)?;
+        ws.b_x_obs.matmul_into(&ws.b_w_inv, &mut ws.b_p_obs)?;
 
         // 3. Omega_X = B_W^{-1} Omega_P B_W^{-T}
-        transpose_into(&b_w_inv, &mut ws.bw_inv_t);
-        b_w_inv.matmul_into(&ws.omega_p, &mut ws.tmp_kk)?;
-        ws.tmp_kk.matmul_into(&ws.bw_inv_t, &mut ws.omega_x)?;
+        transpose_into(&ws.b_w_inv, &mut ws.bw_inv_t);
+        if k == 3 {
+            matmul_3x3_into(
+                ws.b_w_inv.as_slice(),
+                ws.omega_p.as_slice(),
+                ws.tmp_kk.as_mut_slice(),
+            );
+            matmul_3x3_into(
+                ws.tmp_kk.as_slice(),
+                ws.bw_inv_t.as_slice(),
+                ws.omega_x.as_mut_slice(),
+            );
+        } else {
+            ws.b_w_inv.matmul_into(&ws.omega_p, &mut ws.tmp_kk)?;
+            ws.tmp_kk.matmul_into(&ws.bw_inv_t, &mut ws.omega_x)?;
+        }
         symmetrize_in_place(&mut ws.omega_x);
 
         // 4. A_{X,n} = k_inf^Q * c1_n + c0_n
         ws.c1_all[0] = 0.0;
         ws.c0_all[0] = 0.0;
-        for n in 1..=n_max {
-            let b_prev = &ws.b_x_all[(n - 1) * k..n * k];
-            ws.c1_all[n] = ws.c1_all[n - 1] + b_prev[0];
-            ws.omega_x.matvec_into(b_prev, &mut ws.k_buf1)?;
-            ws.c0_all[n] = ws.c0_all[n - 1] + 0.5 * dot_unrolled(b_prev, &ws.k_buf1);
+        if k == 3 {
+            let ox = ws.omega_x.as_slice();
+            let (o00, o01, o02) = (ox[0], ox[1], ox[2]);
+            let (o11, o12, o22) = (ox[4], ox[5], ox[8]);
+            for n in 1..=n_max {
+                let b_prev = &ws.b_x_all[(n - 1) * 3..n * 3];
+                let (b0, b1, b2) = (b_prev[0], b_prev[1], b_prev[2]);
+                ws.c1_all[n] = ws.c1_all[n - 1] + b0;
+                let quad = b0 * (o00 * b0 + 2.0 * (o01 * b1 + o02 * b2))
+                    + b1 * (o11 * b1 + 2.0 * o12 * b2)
+                    + o22 * b2 * b2;
+                ws.c0_all[n] = ws.c0_all[n - 1] + 0.5 * quad;
+            }
+        } else {
+            for n in 1..=n_max {
+                let b_prev = &ws.b_x_all[(n - 1) * k..n * k];
+                ws.c1_all[n] = ws.c1_all[n - 1] + b_prev[0];
+                ws.omega_x.matvec_into(b_prev, &mut ws.k_buf1)?;
+                ws.c0_all[n] = ws.c0_all[n - 1] + 0.5 * dot_unrolled(b_prev, &ws.k_buf1);
+            }
         }
-        for (i, &n_per) in self.obs_mats.iter().enumerate() {
-            let scale = -1.0 / ((n_per as f64) * self.dt_years);
+        for (i, (&n_per, &scale)) in self.obs_mats.iter().zip(self.obs_scales.iter()).enumerate() {
             ws.c1_tilde[i] = scale * ws.c1_all[n_per];
             ws.c0_tilde[i] = scale * ws.c0_all[n_per];
         }
@@ -720,7 +849,7 @@ impl JszLikelihoodContext {
                 ws.b_p_obs.matvec_into(&self.p_bar_plus, &mut ws.m_buf)?;
                 let mut num = 0.0_f64;
                 for i in 0..m {
-                    num += ws.g1[i] * (self.y_bar_plus[i] - ws.m_buf[i] - ws.g0[i]);
+                    num = fmadd(ws.g1[i], self.y_bar_plus[i] - ws.m_buf[i] - ws.g0[i], num);
                 }
                 let g1_norm_sq = dot_unrolled(&ws.g1, &ws.g1);
                 if g1_norm_sq <= 1e-24 {
@@ -731,64 +860,77 @@ impl JszLikelihoodContext {
             }
         };
         for n in 0..=n_max {
-            ws.a_x_all[n] = k_inf_q_used * ws.c1_all[n] + ws.c0_all[n];
+            ws.a_x_all[n] = fmadd(k_inf_q_used, ws.c1_all[n], ws.c0_all[n]);
         }
-        for (i, &n_per) in self.obs_mats.iter().enumerate() {
-            let scale = -1.0 / ((n_per as f64) * self.dt_years);
+        for (i, (&n_per, &scale)) in self.obs_mats.iter().zip(self.obs_scales.iter()).enumerate() {
             ws.a_x_obs[i] = scale * ws.a_x_all[n_per];
         }
         self.weights.matvec_into(&ws.a_x_obs, &mut ws.a_w)?;
         for i in 0..m {
-            ws.a_p_obs[i] = k_inf_q_used * ws.g1[i] + ws.g0[i];
+            ws.a_p_obs[i] = fmadd(k_inf_q_used, ws.g1[i], ws.g0[i]);
         }
 
-        // 6. Single-pass residuals, SSR, sum_t E_t, and E^T P_+ (zero E / E^T allocations!)
-        transpose_into(&ws.b_p_obs, &mut ws.bp_t);
-        self.p_plus.matmul_into(&ws.bp_t, &mut ws.fitted)?;
-        let y_slice = self.y_plus.as_slice();
-        let f_slice = ws.fitted.as_slice();
-        let p_slice = self.p_plus.as_slice();
-        let mut ssr_acc = KahanSum::new();
-
-        if compute_grad {
-            ws.d_neg_lq_da_p.fill(0.0);
-            ws.d_neg_lq_db_p.fill_zeros();
-            let dbp_slice = ws.d_neg_lq_db_p.as_mut_slice();
-            for t in 0..self.t_trans {
-                let off = t * m;
-                let p_row = &p_slice[t * k..(t + 1) * k];
-                for i in 0..m {
-                    let err = y_slice[off + i] - (ws.a_p_obs[i] + f_slice[off + i]);
-                    ssr_acc.add(err * err);
-                    ws.d_neg_lq_da_p[i] += err;
-                    axpy_unrolled(err, p_row, &mut dbp_slice[i * k..(i + 1) * k]);
-                }
-            }
-        } else {
-            for t in 0..self.t_trans {
-                let off = t * m;
-                for i in 0..m {
-                    let err = y_slice[off + i] - (ws.a_p_obs[i] + f_slice[off + i]);
-                    ssr_acc.add(err * err);
-                }
+        // 6. Exact O(M K^2) Pythagorean sufficient statistics for SSR, sum_t E_t, and E^T P_+
+        //    (replaces O(T M K) full-panel pass with zero loss of accuracy!)
+        ws.b_p_obs.matvec_into(&self.p_bar_plus, &mut ws.m_buf)?;
+        for i in 0..m {
+            ws.d_a[i] = self.y_bar_plus[i] - (ws.a_p_obs[i] + ws.m_buf[i]);
+        }
+        {
+            let bh_s = self.b_hat.as_slice();
+            let bp_s = ws.b_p_obs.as_slice();
+            let db_s = ws.d_b.as_mut_slice();
+            for ((dst, &bh), &bp) in db_s.iter_mut().zip(bh_s.iter()).zip(bp_s.iter()) {
+                *dst = bh - bp;
             }
         }
-
-        let ssr = ssr_acc.value().max(1e-30);
+        ws.d_b.matmul_into(&self.s_pp, &mut ws.d_b_spp)?;
+        let ssr_mean = t_f * dot_unrolled(&ws.d_a, &ws.d_a);
+        let ssr_slope = dot_blocked_compensated(ws.d_b.as_slice(), ws.d_b_spp.as_slice());
+        let ssr = (self.rss_perp + ssr_mean + ssr_slope).max(1e-30);
         let sigma_e_sq = ssr / (t_f * self.d_e);
         let log_lik_q = -0.5 * t_f * self.d_e * ((2.0 * PI).ln() + 1.0 + sigma_e_sq.ln());
 
-        // Physical log-likelihood L_P(Omega_P)
-        let (log_lik_p, omega_p_inv) = if include_p_lik {
-            let chol_op = Cholesky { lower: l_p.clone() };
-            let log_det = chol_op.log_det()?;
-            let op_inv = chol_op.inverse()?;
-            op_inv.matmul_into(&self.s_p_hat, &mut ws.tmp_kk)?;
+        if compute_grad {
+            for i in 0..m {
+                ws.d_neg_lq_da_p[i] = t_f * ws.d_a[i];
+            }
+            let dbp_s = ws.d_neg_lq_db_p.as_mut_slice();
+            let dbspp_s = ws.d_b_spp.as_slice();
+            for i in 0..m {
+                let scale_da = t_f * ws.d_a[i];
+                let dst_row = &mut dbp_s[i * k..(i + 1) * k];
+                let spp_row = &dbspp_s[i * k..(i + 1) * k];
+                for j in 0..k {
+                    dst_row[j] = fmadd(scale_da, self.p_bar_plus[j], spp_row[j]);
+                }
+            }
+        }
+
+        // Physical log-likelihood L_P(Omega_P) with zero heap allocations
+        let log_lik_p = if include_p_lik {
+            let lp_s = l_p.as_slice();
+            let mut log_det_acc = KahanSum::new();
+            for i in 0..k {
+                let d = lp_s[i * k + i];
+                if d <= 0.0 || !d.is_finite() {
+                    return Err(TermstructError::NotPositiveDefinite {
+                        context: "jsz::eval_structural_ws (L_P)".into(),
+                        index: i,
+                        value: d,
+                    });
+                }
+                log_det_acc.add(d.ln());
+            }
+            let log_det = 2.0 * log_det_acc.value();
+            invert_lower_triangular_into(l_p, &mut ws.lp_inv)?;
+            transpose_into(&ws.lp_inv, &mut ws.lp_inv_t);
+            ws.lp_inv_t.matmul_into(&ws.lp_inv, &mut ws.op_inv)?;
+            ws.op_inv.matmul_into(&self.s_p_hat, &mut ws.tmp_kk)?;
             let tr_term = ws.tmp_kk.trace()?;
-            let lp = -0.5 * t_f * ((k as f64) * (2.0 * PI).ln() + log_det + tr_term);
-            (lp, Some(op_inv))
+            -0.5 * t_f * ((k as f64) * (2.0 * PI).ln() + log_det + tr_term)
         } else {
-            (0.0, None)
+            0.0
         };
 
         let neg_log_lik = -(log_lik_p + log_lik_q);
@@ -812,29 +954,43 @@ impl JszLikelihoodContext {
         }
         let grad_k_inf_q = dot_unrolled(&ws.d_neg_lq_da_p, &ws.g1);
 
-        // 1. Exact forward-mode gradient w.r.t. each lambda_q[j] (reusing workspace buffers)
+        // 1. Exact forward-mode gradient w.r.t. each lambda_q[j] (zero allocations)
         for j in 0..k {
             ws.db_j[0] = 0.0;
             for n in 1..=n_max {
-                ws.db_j[n] = lambda_q[j] * ws.db_j[n - 1] + ws.b_x_all[(n - 1) * k + j];
+                ws.db_j[n] = fmadd(lambda_q[j], ws.db_j[n - 1], ws.b_x_all[(n - 1) * k + j]);
             }
             ws.db_x_obs.fill_zeros();
             {
                 let dbx = ws.db_x_obs.as_mut_slice();
-                for (i, &n_per) in self.obs_mats.iter().enumerate() {
-                    let scale = -1.0 / ((n_per as f64) * self.dt_years);
+                for (i, (&n_per, &scale)) in
+                    self.obs_mats.iter().zip(self.obs_scales.iter()).enumerate()
+                {
                     dbx[i * k + j] = scale * ws.db_j[n_per];
                 }
             }
             // d(B_W) = W d(B_X), d(B_W^{-1}) = -B_W^{-1} d(B_W) B_W^{-1}
             self.weights.matmul_into(&ws.db_x_obs, &mut ws.db_w)?;
-            b_w_inv.matmul_into(&ws.db_w, &mut ws.tmp_kk)?;
-            ws.tmp_kk.matmul_into(&b_w_inv, &mut ws.db_w_inv)?;
+            if k == 3 {
+                matmul_3x3_into(
+                    ws.b_w_inv.as_slice(),
+                    ws.db_w.as_slice(),
+                    ws.tmp_kk.as_mut_slice(),
+                );
+                matmul_3x3_into(
+                    ws.tmp_kk.as_slice(),
+                    ws.b_w_inv.as_slice(),
+                    ws.db_w_inv.as_mut_slice(),
+                );
+            } else {
+                ws.b_w_inv.matmul_into(&ws.db_w, &mut ws.tmp_kk)?;
+                ws.tmp_kk.matmul_into(&ws.b_w_inv, &mut ws.db_w_inv)?;
+            }
             for v in ws.db_w_inv.as_mut_slice() {
                 *v = -*v;
             }
             // d(B_P) = d(B_X) B_W^{-1} + B_X d(B_W^{-1})
-            ws.db_x_obs.matmul_into(&b_w_inv, &mut ws.db_p)?;
+            ws.db_x_obs.matmul_into(&ws.b_w_inv, &mut ws.db_p)?;
             ws.b_x_obs.matmul_into(&ws.db_w_inv, &mut ws.tmp_mk)?;
             for (dst, &src) in ws
                 .db_p
@@ -845,8 +1001,21 @@ impl JszLikelihoodContext {
                 *dst += src;
             }
             // d(Omega_X) = term1 + term1^T where term1 = d(B_W^{-1}) Omega_P B_W^{-T}
-            ws.db_w_inv.matmul_into(&ws.omega_p, &mut ws.tmp_kk)?;
-            ws.tmp_kk.matmul_into(&ws.bw_inv_t, &mut ws.d_omega_x)?;
+            if k == 3 {
+                matmul_3x3_into(
+                    ws.db_w_inv.as_slice(),
+                    ws.omega_p.as_slice(),
+                    ws.tmp_kk.as_mut_slice(),
+                );
+                matmul_3x3_into(
+                    ws.tmp_kk.as_slice(),
+                    ws.bw_inv_t.as_slice(),
+                    ws.d_omega_x.as_mut_slice(),
+                );
+            } else {
+                ws.db_w_inv.matmul_into(&ws.omega_p, &mut ws.tmp_kk)?;
+                ws.tmp_kk.matmul_into(&ws.bw_inv_t, &mut ws.d_omega_x)?;
+            }
             {
                 let dox = ws.d_omega_x.as_mut_slice();
                 for r in 0..k {
@@ -861,16 +1030,31 @@ impl JszLikelihoodContext {
             // d(A_{X,n}) / d(lambda_j)
             ws.da_x_all[0] = 0.0;
             let k0_j = if j == 0 { k_inf_q_used } else { 0.0 };
-            for n in 1..=n_max {
-                let b_prev = &ws.b_x_all[(n - 1) * k..n * k];
-                ws.omega_x.matvec_into(b_prev, &mut ws.k_buf1)?;
-                ws.d_omega_x.matvec_into(b_prev, &mut ws.k_buf2)?;
-                let term_db = ws.db_j[n - 1] * (k0_j + ws.k_buf1[j]);
-                let term_dox = 0.5 * dot_unrolled(b_prev, &ws.k_buf2);
-                ws.da_x_all[n] = ws.da_x_all[n - 1] + term_db + term_dox;
+            if k == 3 {
+                let ox = ws.omega_x.as_slice();
+                let dox = ws.d_omega_x.as_slice();
+                for n in 1..=n_max {
+                    let b_prev = &ws.b_x_all[(n - 1) * 3..n * 3];
+                    let ob = matvec_3x3(ox, b_prev);
+                    let dob = matvec_3x3(dox, b_prev);
+                    let term_db = ws.db_j[n - 1] * (k0_j + ob[j]);
+                    let term_dox =
+                        0.5 * (b_prev[0] * dob[0] + b_prev[1] * dob[1] + b_prev[2] * dob[2]);
+                    ws.da_x_all[n] = ws.da_x_all[n - 1] + term_db + term_dox;
+                }
+            } else {
+                for n in 1..=n_max {
+                    let b_prev = &ws.b_x_all[(n - 1) * k..n * k];
+                    ws.omega_x.matvec_into(b_prev, &mut ws.k_buf1)?;
+                    ws.d_omega_x.matvec_into(b_prev, &mut ws.k_buf2)?;
+                    let term_db = ws.db_j[n - 1] * (k0_j + ws.k_buf1[j]);
+                    let term_dox = 0.5 * dot_unrolled(b_prev, &ws.k_buf2);
+                    ws.da_x_all[n] = ws.da_x_all[n - 1] + term_db + term_dox;
+                }
             }
-            for (i, &n_per) in self.obs_mats.iter().enumerate() {
-                let scale = -1.0 / ((n_per as f64) * self.dt_years);
+            for (i, (&n_per, &scale)) in
+                self.obs_mats.iter().zip(self.obs_scales.iter()).enumerate()
+            {
                 ws.da_x_obs[i] = scale * ws.da_x_all[n_per];
             }
             // d(a_P) = (I_M - B_P W) d(a_X) - d(B_P) A_W
@@ -884,9 +1068,10 @@ impl JszLikelihoodContext {
                 + dot_blocked_compensated(ws.d_neg_lq_db_p.as_slice(), ws.db_p.as_slice());
         }
 
-        // 2. Exact gradient w.r.t. L_P (lower-triangular)
+        // 2. Exact gradient w.r.t. L_P (lower-triangular, zero heap allocations)
         ws.grad_l_p.fill_zeros();
         if include_p_lik {
+            transpose_into(&ws.b_p_obs, &mut ws.bp_t);
             ws.bp_t.matvec_into(&ws.d_neg_lq_da_p, &mut ws.k_buf1)?;
             self.weights_t.matvec_into(&ws.k_buf1, &mut ws.m_buf)?;
             for i in 0..m {
@@ -896,8 +1081,10 @@ impl JszLikelihoodContext {
             ws.c_cum.fill(0.0);
             ws.d_ox_buf.fill(0.0);
             ws.mat_weights.fill(0.0);
-            for (i, &n_per) in self.obs_mats.iter().enumerate() {
-                ws.mat_weights[n_per] += -ws.q_tilde[i] / (2.0 * (n_per as f64) * self.dt_years);
+            for (i, (&n_per, &scale)) in
+                self.obs_mats.iter().zip(self.obs_scales.iter()).enumerate()
+            {
+                ws.mat_weights[n_per] += 0.5 * ws.q_tilde[i] * scale;
             }
             for n in 1..=n_max {
                 let b_prev = &ws.b_x_all[(n - 1) * k..n * k];
@@ -909,24 +1096,22 @@ impl JszLikelihoodContext {
                     axpy_unrolled(wn, &ws.c_cum, &mut ws.d_ox_buf);
                 }
             }
-            let d_ox_mat = Matrix::from_row_major(k, k, ws.d_ox_buf.clone())?;
+            ws.d_ox_mat.as_mut_slice().copy_from_slice(&ws.d_ox_buf);
             // d(-L_Q)/d(L_P) = 2 * B_W^{-T} (d(-L_Q)/d(Omega_X)) B_W^{-1} L_P
-            ws.bw_inv_t.matmul_into(&d_ox_mat, &mut ws.tmp_kk)?;
-            let mut d_lq_dl = ws.tmp_kk.matmul(&b_w_inv)?.matmul(l_p)?;
-            for v in d_lq_dl.as_mut_slice() {
+            ws.bw_inv_t.matmul_into(&ws.d_ox_mat, &mut ws.tmp_kk)?;
+            ws.tmp_kk.matmul_into(&ws.b_w_inv, &mut ws.tmp_kk2)?;
+            ws.tmp_kk2.matmul_into(l_p, &mut ws.d_lq_dl)?;
+            for v in ws.d_lq_dl.as_mut_slice() {
                 *v *= 2.0;
             }
 
-            let op_inv = omega_p_inv.ok_or_else(|| {
-                TermstructError::NumericalInstability("missing Omega_P^{-1}".into())
-            })?;
-            let lp_inv = Lu::decompose(l_p)?.inverse()?;
-            let lp_inv_t = lp_inv.transpose();
-            op_inv.matmul_into(&self.s_p_hat, &mut ws.tmp_kk)?;
-            let sandwich_l = ws.tmp_kk.matmul(&op_inv)?.matmul(l_p)?;
-            let d_lq_s = d_lq_dl.as_slice();
-            let lp_t_s = lp_inv_t.as_slice();
-            let sand_s = sandwich_l.as_slice();
+            // Note: ws.tmp_kk already holds op_inv * s_p_hat from physical log-likelihood above
+            ws.op_inv.matmul_into(&self.s_p_hat, &mut ws.tmp_kk)?;
+            ws.tmp_kk.matmul_into(&ws.op_inv, &mut ws.tmp_kk2)?;
+            ws.tmp_kk2.matmul_into(l_p, &mut ws.sandwich_l)?;
+            let d_lq_s = ws.d_lq_dl.as_slice();
+            let lp_t_s = ws.lp_inv_t.as_slice();
+            let sand_s = ws.sandwich_l.as_slice();
             let glp = ws.grad_l_p.as_mut_slice();
             for i in 0..k {
                 for j in 0..=i {
@@ -1250,23 +1435,23 @@ impl JszModel {
             JszLikelihoodConvention::FullCrossSection => m as f64,
         };
 
-        let ctx = JszLikelihoodContext {
+        let ctx = JszLikelihoodContext::from_panel_data(
             k,
             m,
             t_trans,
             d_e,
             n_max,
-            dt_years: dt,
-            eps_gap: self.config.min_eigenvalue_gap,
-            obs_mats: obs_mats.clone(),
-            weights: pca.weights.clone(),
-            weights_t: pca.weights.transpose(),
+            dt,
+            self.config.min_eigenvalue_gap,
+            obs_mats.clone(),
+            pca.weights.clone(),
             y_plus,
             p_plus,
             y_bar_plus,
             p_bar_plus,
-            s_p_hat: s_p_hat.clone(),
-        };
+            s_p_hat.clone(),
+            chol_sp.lower.clone(),
+        )?;
 
         // 3. Stage A: Multi-start 3-D warm start over eta (fixed Omega_P = S_P_hat),
         // parallelized via std::thread::scope respecting self.config.n_threads with workspace reuse
@@ -1289,8 +1474,7 @@ impl JszModel {
                 let l_fixed = &chol_sp.lower;
                 let cfg_ref = &stage_a_cfg;
                 s.spawn(move || {
-                    let Ok(mut ws) =
-                        JszEvalWorkspace::new(ctx_ref.k, ctx_ref.m, ctx_ref.t_trans, ctx_ref.n_max)
+                    let Ok(mut ws) = JszEvalWorkspace::new(ctx_ref.k, ctx_ref.m, ctx_ref.n_max)
                     else {
                         return;
                     };
@@ -1322,7 +1506,7 @@ impl JszModel {
             })?;
 
         // 4. Stage B: Full joint BFGS MLE over (eta, u_chol[, k_inf_q]) with reusable workspace
-        let mut ws_b = JszEvalWorkspace::new(k, m, t_trans, n_max)?;
+        let mut ws_b = JszEvalWorkspace::new(k, m, n_max)?;
         let u_chol_0 = pack_cholesky(&chol_sp.lower)?;
         let (lam_a, _, _) = eta_to_lambda(&best_eta, self.config.min_eigenvalue_gap)?;
         let eval_a =
@@ -1356,7 +1540,9 @@ impl JszModel {
             .map(|(&t, &s)| t / s)
             .collect();
         let mut th_buf = vec![0.0_f64; theta0.len()];
-        let bfgs_z = minimize_bfgs_into(&z0, &self.config.bfgs, |z, grad_out| {
+        let mut stage_b_cfg = self.config.bfgs.clone();
+        stage_b_cfg.rel_f_tol = stage_b_cfg.rel_f_tol.min(1e-14);
+        let bfgs_z = minimize_bfgs_into(&z0, &stage_b_cfg, |z, grad_out| {
             for ((dst, &zi), &si) in th_buf.iter_mut().zip(z.iter()).zip(pscale.iter()) {
                 *dst = zi * si;
             }
@@ -1439,26 +1625,90 @@ impl JszModel {
             n_max,
         )?;
 
-        // 7. Decomposition across all T_obs dates and 1..=n_max maturities
+        // 7. Decomposition across all T_obs dates and 1..=n_max maturities (parallel + K=3 fast path)
         let mut fitted_data = vec![0.0; t_obs * n_max];
         let mut rf_data = vec![0.0; t_obs * n_max];
         let mut tp_data = vec![0.0; t_obs * n_max];
         let bp_slice = loadings.b_p_yield.as_slice();
         let bp_rf_slice = loadings.b_p_yield_rf.as_slice();
-
-        for t in 0..t_obs {
-            let pt = &p_slice[t * k..(t + 1) * k];
-            let base = t * n_max;
-            for idx in 0..n_max {
-                let bp_p = dot_unrolled(&bp_slice[idx * k..(idx + 1) * k], pt);
-                let bp_rf_p = dot_unrolled(&bp_rf_slice[idx * k..(idx + 1) * k], pt);
-                let y_fit = loadings.a_p_yield[idx] + bp_p;
-                let y_rf = loadings.a_p_yield_rf[idx] + bp_rf_p;
-                let pos = base + idx;
-                fitted_data[pos] = y_fit;
-                rf_data[pos] = y_rf;
-                tp_data[pos] = y_fit - y_rf;
+        let a_p_ref = &loadings.a_p_yield;
+        let a_rf_ref = &loadings.a_p_yield_rf;
+        let decomp_workers = if t_obs >= 1024 {
+            resolve_threads(self.config.n_threads, t_obs / 256)
+        } else {
+            1
+        };
+        let fill_jsz_chunk = |p_chunk: &[f64],
+                              n_rows: usize,
+                              fit_ch: &mut [f64],
+                              rf_ch: &mut [f64],
+                              tp_ch: &mut [f64]| {
+            if k == 3 {
+                for local_t in 0..n_rows {
+                    let pt = &p_chunk[local_t * 3..(local_t + 1) * 3];
+                    let p0 = pt[0];
+                    let p1 = pt[1];
+                    let p2 = pt[2];
+                    let base = local_t * n_max;
+                    for idx in 0..n_max {
+                        let bo = idx * 3;
+                        let y_fit = fmadd(
+                            bp_slice[bo + 2],
+                            p2,
+                            fmadd(bp_slice[bo + 1], p1, fmadd(bp_slice[bo], p0, a_p_ref[idx])),
+                        );
+                        let y_rf = fmadd(
+                            bp_rf_slice[bo + 2],
+                            p2,
+                            fmadd(
+                                bp_rf_slice[bo + 1],
+                                p1,
+                                fmadd(bp_rf_slice[bo], p0, a_rf_ref[idx]),
+                            ),
+                        );
+                        let pos = base + idx;
+                        fit_ch[pos] = y_fit;
+                        rf_ch[pos] = y_rf;
+                        tp_ch[pos] = y_fit - y_rf;
+                    }
+                }
+            } else {
+                for local_t in 0..n_rows {
+                    let pt = &p_chunk[local_t * k..(local_t + 1) * k];
+                    let base = local_t * n_max;
+                    for idx in 0..n_max {
+                        let y_fit =
+                            a_p_ref[idx] + dot_unrolled(&bp_slice[idx * k..(idx + 1) * k], pt);
+                        let y_rf =
+                            a_rf_ref[idx] + dot_unrolled(&bp_rf_slice[idx * k..(idx + 1) * k], pt);
+                        let pos = base + idx;
+                        fit_ch[pos] = y_fit;
+                        rf_ch[pos] = y_rf;
+                        tp_ch[pos] = y_fit - y_rf;
+                    }
+                }
             }
+        };
+        if decomp_workers <= 1 {
+            fill_jsz_chunk(p_slice, t_obs, &mut fitted_data, &mut rf_data, &mut tp_data);
+        } else {
+            let rows_per_worker = t_obs.div_ceil(decomp_workers);
+            let elems_per_worker = rows_per_worker * n_max;
+            std::thread::scope(|s| {
+                let mut row_start = 0usize;
+                for ((fit_ch, rf_ch), tp_ch) in fitted_data
+                    .chunks_mut(elems_per_worker)
+                    .zip(rf_data.chunks_mut(elems_per_worker))
+                    .zip(tp_data.chunks_mut(elems_per_worker))
+                {
+                    let n_rows = fit_ch.len() / n_max;
+                    let p_chunk = &p_slice[row_start * k..(row_start + n_rows) * k];
+                    s.spawn(move || {
+                        fill_jsz_chunk(p_chunk, n_rows, fit_ch, rf_ch, tp_ch);
+                    });
+                    row_start += n_rows;
+                }
+            });
         }
 
         let maturities_years: Vec<f64> = loadings
@@ -1521,15 +1771,22 @@ impl JszModel {
             }
             struct_x.push(final_sigma_e.max(1e-7));
 
-            // Helper returning per-transition negative log-likelihoods [-ell_1(s), ..., -ell_T(s)]
-            let eval_step_nll = |s: &[f64]| -> Result<Vec<f64>> {
+            // Helper returning per-transition negative log-likelihoods for BOTH exact
+            // cancellation-free Hessian and Huber-White sandwich scores (reusing workspace buffers!)
+            let eval_step_nll_ws = |s: &[f64],
+                                    lp_mat: &mut Matrix,
+                                    ws: &mut JszEvalWorkspace,
+                                    y_work: &mut [f64],
+                                    out: &mut [f64]|
+             -> Result<()> {
                 let lam = &s[0..k];
                 let kinf = s[k];
-                let mut lp_mat = Matrix::zeros(k, k)?;
+                lp_mat.fill_zeros();
+                let lp_s = lp_mat.as_mut_slice();
                 let mut idx = k + 1;
                 for i in 0..k {
                     for j in 0..=i {
-                        lp_mat.set(i, j, s[idx])?;
+                        lp_s[i * k + j] = s[idx];
                         idx += 1;
                     }
                 }
@@ -1537,70 +1794,368 @@ impl JszModel {
                 if sig_e <= 0.0 || !sig_e.is_finite() {
                     return Err(TermstructError::InvalidInput("non-positive sigma_e".into()));
                 }
-                let omega_p_s = lp_mat.matmul(&lp_mat.transpose())?.symmetrize()?;
-                let c_s = evaluate_riccati_core(
-                    lam,
-                    Some(kinf),
-                    &omega_p_s,
-                    &ctx.weights,
-                    &ctx.obs_mats,
-                    ctx.n_max,
-                    ctx.dt_years,
-                    None,
-                    None,
-                )?;
-                let fitted_s = ctx.p_plus.matmul(&c_s.b_p_obs.transpose())?;
-                let chol_s = Cholesky::decompose(&omega_p_s)?;
-                let log_det = chol_s.log_det()?;
-                let sig2 = sig_e * sig_e;
-                let const_q = 0.5 * ctx.d_e * ((2.0 * PI).ln() + sig2.ln());
-                let const_p = 0.5 * ((k as f64) * (2.0 * PI).ln() + log_det);
+                transpose_into(lp_mat, &mut ws.l_p_t);
+                lp_mat.matmul_into(&ws.l_p_t, &mut ws.omega_p)?;
+                symmetrize_in_place(&mut ws.omega_p);
 
-                let y_s = ctx.y_plus.as_slice();
-                let f_s = fitted_s.as_slice();
-                let u_s = u_hat_t.as_slice();
-                let mut y_work = vec![0.0; k];
-                let mut x_work = vec![0.0; k];
-                let mut out = Vec::with_capacity(ctx.t_trans);
-                for t in 0..ctx.t_trans {
-                    let row_off = t * ctx.m;
-                    let mut ssr_t = 0.0_f64;
-                    for i in 0..ctx.m {
-                        let e = y_s[row_off + i] - (c_s.a_p_obs[i] + f_s[row_off + i]);
-                        ssr_t += e * e;
+                ws.b_x_all[0..k].fill(0.0);
+                for n in 1..=ctx.n_max {
+                    let prev_off = (n - 1) * k;
+                    let cur_off = n * k;
+                    for (j, &lam_j) in lam.iter().enumerate().take(k) {
+                        ws.b_x_all[cur_off + j] = fmadd(lam_j, ws.b_x_all[prev_off + j], -1.0);
                     }
-                    let u_t = &u_s[t * k..(t + 1) * k];
-                    chol_s.solve_vec_into(u_t, &mut y_work, &mut x_work)?;
-                    let quad_p = dot_unrolled(u_t, &x_work);
-                    let nll_t = const_p + 0.5 * quad_p + const_q + 0.5 * ssr_t / sig2;
-                    out.push(nll_t);
                 }
-                Ok(out)
+                {
+                    let bx_dst = ws.b_x_obs.as_mut_slice();
+                    for (i, (&n_per, &scale)) in
+                        ctx.obs_mats.iter().zip(ctx.obs_scales.iter()).enumerate()
+                    {
+                        let src_row = &ws.b_x_all[n_per * k..(n_per + 1) * k];
+                        let dst_row = &mut bx_dst[i * k..(i + 1) * k];
+                        for j in 0..k {
+                            dst_row[j] = scale * src_row[j];
+                        }
+                    }
+                }
+                ctx.weights.matmul_into(&ws.b_x_obs, &mut ws.b_w)?;
+                let det_bw = ws.lu_ws.det_and_inverse_into(
+                    &ws.b_w,
+                    &mut ws.b_w_inv,
+                    "jsz::eval_step_nll_ws (B_W)",
+                )?;
+                if !det_bw.is_finite() || det_bw.abs() < 1e-14 {
+                    return Err(TermstructError::SingularMatrix {
+                        context: "jsz::eval_step_nll_ws (B_W)".into(),
+                        pivot: det_bw,
+                    });
+                }
+                ws.b_x_obs.matmul_into(&ws.b_w_inv, &mut ws.b_p_obs)?;
+                transpose_into(&ws.b_w_inv, &mut ws.bw_inv_t);
+                ws.b_w_inv.matmul_into(&ws.omega_p, &mut ws.tmp_kk)?;
+                ws.tmp_kk.matmul_into(&ws.bw_inv_t, &mut ws.omega_x)?;
+                symmetrize_in_place(&mut ws.omega_x);
+
+                ws.c1_all[0] = 0.0;
+                ws.c0_all[0] = 0.0;
+                if k == 3 {
+                    let ox = ws.omega_x.as_slice();
+                    let (o00, o01, o02) = (ox[0], ox[1], ox[2]);
+                    let (o11, o12, o22) = (ox[4], ox[5], ox[8]);
+                    for n in 1..=ctx.n_max {
+                        let b_prev = &ws.b_x_all[(n - 1) * 3..n * 3];
+                        let (b0, b1, b2) = (b_prev[0], b_prev[1], b_prev[2]);
+                        ws.c1_all[n] = ws.c1_all[n - 1] + b0;
+                        let quad = b0 * (o00 * b0 + 2.0 * (o01 * b1 + o02 * b2))
+                            + b1 * (o11 * b1 + 2.0 * o12 * b2)
+                            + o22 * b2 * b2;
+                        ws.c0_all[n] = ws.c0_all[n - 1] + 0.5 * quad;
+                    }
+                } else {
+                    for n in 1..=ctx.n_max {
+                        let b_prev = &ws.b_x_all[(n - 1) * k..n * k];
+                        ws.c1_all[n] = ws.c1_all[n - 1] + b_prev[0];
+                        ws.omega_x.matvec_into(b_prev, &mut ws.k_buf1)?;
+                        ws.c0_all[n] = ws.c0_all[n - 1] + 0.5 * dot_unrolled(b_prev, &ws.k_buf1);
+                    }
+                }
+                for (i, (&n_per, &scale)) in
+                    ctx.obs_mats.iter().zip(ctx.obs_scales.iter()).enumerate()
+                {
+                    ws.a_x_obs[i] = scale * fmadd(kinf, ws.c1_all[n_per], ws.c0_all[n_per]);
+                }
+                ctx.weights.matvec_into(&ws.a_x_obs, &mut ws.k_buf1)?;
+                ws.b_p_obs.matvec_into(&ws.k_buf1, &mut ws.m_buf)?;
+                for i in 0..ctx.m {
+                    ws.a_p_obs[i] = ws.a_x_obs[i] - ws.m_buf[i];
+                }
+
+                let mut log_det_acc = KahanSum::new();
+                for i in 0..k {
+                    let d = lp_mat.as_slice()[i * k + i];
+                    if d <= 0.0 || !d.is_finite() {
+                        return Err(TermstructError::NotPositiveDefinite {
+                            context: "jsz::eval_step_nll_ws (L_P)".into(),
+                            index: i,
+                            value: d,
+                        });
+                    }
+                    log_det_acc.add(d.ln());
+                }
+                let log_det = 2.0 * log_det_acc.value();
+                let sig2 = sig_e * sig_e;
+                let inv_2sig2 = 0.5 / sig2;
+                let const_term = 0.5 * ((k as f64) * (2.0 * PI).ln() + log_det)
+                    + 0.5 * ctx.d_e * ((2.0 * PI).ln() + sig2.ln());
+
+                // Fused single-pass SSR + triangular forward solve (zero fitted_s buffer)
+                let y_s = ctx.y_plus.as_slice();
+                let p_s = ctx.p_plus.as_slice();
+                let bp_s = ws.b_p_obs.as_slice();
+                let u_s = u_hat_t.as_slice();
+                let lp_data = lp_mat.as_slice();
+                if k == 3 {
+                    let inv_l00 = 1.0 / lp_data[0];
+                    let inv_l11 = 1.0 / lp_data[4];
+                    let inv_l22 = 1.0 / lp_data[8];
+                    let (l10, l20, l21) = (lp_data[3], lp_data[6], lp_data[7]);
+                    for (t, out_t) in out.iter_mut().enumerate().take(ctx.t_trans) {
+                        let p_row = &p_s[t * 3..(t + 1) * 3];
+                        let (p0, p1, p2) = (p_row[0], p_row[1], p_row[2]);
+                        let y_row = &y_s[t * ctx.m..(t + 1) * ctx.m];
+                        let mut ssr_t = 0.0_f64;
+                        for (i, &yi) in y_row.iter().enumerate().take(ctx.m) {
+                            let bo = i * 3;
+                            let fit_i = fmadd(
+                                bp_s[bo + 2],
+                                p2,
+                                fmadd(bp_s[bo + 1], p1, fmadd(bp_s[bo], p0, ws.a_p_obs[i])),
+                            );
+                            let e = yi - fit_i;
+                            ssr_t = fmadd(e, e, ssr_t);
+                        }
+                        let u_t = &u_s[t * 3..(t + 1) * 3];
+                        let y0 = u_t[0] * inv_l00;
+                        let y1 = fmadd(-l10, y0, u_t[1]) * inv_l11;
+                        let y2 = fmadd(-l21, y1, fmadd(-l20, y0, u_t[2])) * inv_l22;
+                        let quad_p = fmadd(y2, y2, fmadd(y1, y1, y0 * y0));
+                        *out_t = const_term + 0.5 * quad_p + ssr_t * inv_2sig2;
+                    }
+                } else {
+                    for (t, out_t) in out.iter_mut().enumerate().take(ctx.t_trans) {
+                        let p_row = &p_s[t * k..(t + 1) * k];
+                        let y_row = &y_s[t * ctx.m..(t + 1) * ctx.m];
+                        let mut ssr_t = 0.0_f64;
+                        for i in 0..ctx.m {
+                            let fit_i =
+                                ws.a_p_obs[i] + dot_unrolled(&bp_s[i * k..(i + 1) * k], p_row);
+                            let e = y_row[i] - fit_i;
+                            ssr_t = fmadd(e, e, ssr_t);
+                        }
+                        let u_t = &u_s[t * k..(t + 1) * k];
+                        let mut quad_p = 0.0_f64;
+                        for i in 0..k {
+                            let mut acc = 0.0_f64;
+                            let l_row = i * k;
+                            for j in 0..i {
+                                acc = fmadd(lp_data[l_row + j], y_work[j], acc);
+                            }
+                            let yi = (u_t[i] - acc) / lp_data[l_row + i];
+                            y_work[i] = yi;
+                            quad_p = fmadd(yi, yi, quad_p);
+                        }
+                        *out_t = const_term + 0.5 * quad_p + ssr_t * inv_2sig2;
+                    }
+                }
+                Ok(())
             };
 
-            let hess_res = numerical_hessian_sum_parallel(
-                &struct_x,
-                &self.config.hessian,
-                self.config.n_threads,
-                eval_step_nll,
-            );
+            // Multi-core per-observation cancellation-free Hessian with reusable workspace per worker
+            let p_dim = struct_x.len();
+            let hess_res = (|| -> Result<Matrix> {
+                let t_len = ctx.t_trans;
+                let mut s0 = vec![0.0_f64; t_len];
+                let mut ws0 = JszEvalWorkspace::new(k, m, n_max)?;
+                let mut lp0 = Matrix::zeros(k, k)?;
+                let mut yw0 = vec![0.0_f64; k];
+                eval_step_nll_ws(&struct_x, &mut lp0, &mut ws0, &mut yw0, &mut s0)?;
+                let steps: Vec<f64> = struct_x
+                    .iter()
+                    .map(|&xi| {
+                        let ax = xi.abs();
+                        if ax > 1e-12 {
+                            (self.config.hessian.rel_step * ax)
+                                .max(self.config.hessian.min_step.min(0.1 * ax))
+                        } else {
+                            self.config.hessian.min_step.max(1e-10)
+                        }
+                    })
+                    .collect();
+                let n_pairs = p_dim * (p_dim + 1) / 2;
+                let mut pairs = Vec::with_capacity(n_pairs);
+                for i in 0..p_dim {
+                    for j in i..p_dim {
+                        pairs.push((i, j));
+                    }
+                }
+                let workers = resolve_threads(self.config.n_threads, n_pairs);
+                let chunk_size = n_pairs.div_ceil(workers);
+                let mut pair_vals = vec![0.0_f64; n_pairs];
+                let ok_flag = std::sync::atomic::AtomicBool::new(true);
+                std::thread::scope(|s| {
+                    let mut start = 0usize;
+                    for out_chunk in pair_vals.chunks_mut(chunk_size) {
+                        let len = out_chunk.len();
+                        let pair_slice = &pairs[start..start + len];
+                        let sx_ref = &struct_x;
+                        let s0_ref = &s0;
+                        let steps_ref = &steps;
+                        let eval_ref = &eval_step_nll_ws;
+                        let ok_ref = &ok_flag;
+                        s.spawn(move || {
+                            let Ok(mut ws) = JszEvalWorkspace::new(k, m, n_max) else {
+                                ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
+                                return;
+                            };
+                            let Ok(mut lp_mat) = Matrix::zeros(k, k) else {
+                                ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
+                                return;
+                            };
+                            let mut y_work = vec![0.0_f64; k];
+                            let mut work = sx_ref.to_vec();
+                            let mut sp = vec![0.0_f64; t_len];
+                            let mut sm = vec![0.0_f64; t_len];
+                            let mut spp = vec![0.0_f64; t_len];
+                            let mut spm = vec![0.0_f64; t_len];
+                            let mut smp = vec![0.0_f64; t_len];
+                            let mut smm = vec![0.0_f64; t_len];
+                            for (dst, &(i, j)) in out_chunk.iter_mut().zip(pair_slice.iter()) {
+                                let hi = steps_ref[i];
+                                if i == j {
+                                    work[i] = sx_ref[i] + hi;
+                                    let r1 =
+                                        eval_ref(&work, &mut lp_mat, &mut ws, &mut y_work, &mut sp);
+                                    work[i] = sx_ref[i] - hi;
+                                    let r2 =
+                                        eval_ref(&work, &mut lp_mat, &mut ws, &mut y_work, &mut sm);
+                                    work[i] = sx_ref[i];
+                                    if r1.is_err() || r2.is_err() {
+                                        ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
+                                        return;
+                                    }
+                                    let mut acc = KahanSum::new();
+                                    for ((&vp, &v0), &vm) in
+                                        sp.iter().zip(s0_ref.iter()).zip(sm.iter())
+                                    {
+                                        acc.add((vp - v0) + (vm - v0));
+                                    }
+                                    *dst = acc.value() / (hi * hi);
+                                } else {
+                                    let hj = steps_ref[j];
+                                    work[i] = sx_ref[i] + hi;
+                                    work[j] = sx_ref[j] + hj;
+                                    let r1 = eval_ref(
+                                        &work,
+                                        &mut lp_mat,
+                                        &mut ws,
+                                        &mut y_work,
+                                        &mut spp,
+                                    );
+                                    work[j] = sx_ref[j] - hj;
+                                    let r2 = eval_ref(
+                                        &work,
+                                        &mut lp_mat,
+                                        &mut ws,
+                                        &mut y_work,
+                                        &mut spm,
+                                    );
+                                    work[i] = sx_ref[i] - hi;
+                                    let r3 = eval_ref(
+                                        &work,
+                                        &mut lp_mat,
+                                        &mut ws,
+                                        &mut y_work,
+                                        &mut smm,
+                                    );
+                                    work[j] = sx_ref[j] + hj;
+                                    let r4 = eval_ref(
+                                        &work,
+                                        &mut lp_mat,
+                                        &mut ws,
+                                        &mut y_work,
+                                        &mut smp,
+                                    );
+                                    work[i] = sx_ref[i];
+                                    work[j] = sx_ref[j];
+                                    if r1.is_err() || r2.is_err() || r3.is_err() || r4.is_err() {
+                                        ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
+                                        return;
+                                    }
+                                    let mut acc = KahanSum::new();
+                                    for (((&vpp, &vpm), &vmp), &vmm) in
+                                        spp.iter().zip(spm.iter()).zip(smp.iter()).zip(smm.iter())
+                                    {
+                                        acc.add((vpp - vpm) - (vmp - vmm));
+                                    }
+                                    *dst = acc.value() / (4.0 * hi * hj);
+                                }
+                            }
+                        });
+                        start += len;
+                    }
+                });
+                if !ok_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(TermstructError::NumericalInstability(
+                        "JSZ parallel Hessian evaluation failed".into(),
+                    ));
+                }
+                let mut hess_data = vec![0.0_f64; p_dim * p_dim];
+                for (&(i, j), &v) in pairs.iter().zip(pair_vals.iter()) {
+                    if !v.is_finite() {
+                        return Err(TermstructError::NumericalInstability(
+                            "non-finite JSZ Hessian entry".into(),
+                        ));
+                    }
+                    hess_data[i * p_dim + j] = v;
+                    hess_data[j * p_dim + i] = v;
+                }
+                Matrix::from_row_major(p_dim, p_dim, hess_data)
+            })();
 
             let fisher_opt = match hess_res {
-                Ok(h) => Cholesky::decompose(&h)
-                    .and_then(|c| c.inverse())
-                    .or_else(|_| Lu::decompose(&h).and_then(|lu| lu.inverse()))
-                    .ok(),
+                Ok(h) => {
+                    // Symmetrically equilibrate H -> D^{-1} H D^{-1} before inversion (cond 3e10 -> O(10))
+                    let mut inv_d = Vec::with_capacity(p_dim);
+                    let mut ok_d = true;
+                    for i in 0..p_dim {
+                        let di = h.get(i, i).unwrap_or(0.0);
+                        if !di.is_finite() || di <= 0.0 {
+                            ok_d = false;
+                            break;
+                        }
+                        inv_d.push(1.0 / di.sqrt());
+                    }
+                    if ok_d {
+                        let mut c_data = vec![0.0_f64; p_dim * p_dim];
+                        let hs = h.as_slice();
+                        for i in 0..p_dim {
+                            for j in 0..p_dim {
+                                c_data[i * p_dim + j] = hs[i * p_dim + j] * inv_d[i] * inv_d[j];
+                            }
+                        }
+                        Matrix::from_row_major(p_dim, p_dim, c_data)
+                            .and_then(|c| {
+                                Cholesky::decompose(&c)
+                                    .and_then(|ch| ch.inverse())
+                                    .or_else(|_| Lu::decompose(&c).and_then(|lu| lu.inverse()))
+                            })
+                            .and_then(|mut cinv| {
+                                let cs = cinv.as_mut_slice();
+                                for i in 0..p_dim {
+                                    for j in 0..p_dim {
+                                        cs[i * p_dim + j] *= inv_d[i] * inv_d[j];
+                                    }
+                                }
+                                cinv.symmetrize()
+                            })
+                            .ok()
+                    } else {
+                        Cholesky::decompose(&h)
+                            .and_then(|c| c.inverse())
+                            .or_else(|_| Lu::decompose(&h).and_then(|lu| lu.inverse()))
+                            .ok()
+                    }
+                }
                 Err(_) => None,
             };
 
             if let Some(ref h_inv) = fisher_opt {
-                let p_dim = struct_x.len();
                 let mut se_f = Vec::with_capacity(p_dim);
                 for i in 0..p_dim {
                     se_f.push(h_inv.get(i, i)?.max(0.0).sqrt());
                 }
 
-                // Multi-core per-observation score matrix G^T (p_dim x t_trans) in contiguous flat buffer
+                // Multi-core per-observation score matrix G^T (p_dim x t_trans) reusing workspace
                 let mut g_cols_flat = vec![0.0; p_dim * ctx.t_trans];
                 let score_workers = resolve_threads(self.config.n_threads, p_dim);
                 let col_chunk = p_dim.div_ceil(score_workers);
@@ -1612,9 +2167,20 @@ impl JszModel {
                         let n_cols = out_slice.len() / ctx.t_trans;
                         let sx_ref = &struct_x;
                         let ok_ref = &ok_flag;
-                        let eval_ref = &eval_step_nll;
+                        let eval_ref = &eval_step_nll_ws;
                         let t_len = ctx.t_trans;
                         s.spawn(move || {
+                            let Ok(mut ws) = JszEvalWorkspace::new(k, m, n_max) else {
+                                ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
+                                return;
+                            };
+                            let Ok(mut lp_mat) = Matrix::zeros(k, k) else {
+                                ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
+                                return;
+                            };
+                            let mut y_work = vec![0.0; k];
+                            let mut vp = vec![0.0; t_len];
+                            let mut vm = vec![0.0; t_len];
                             let mut work = sx_ref.to_vec();
                             for local_j in 0..n_cols {
                                 let j = col_start + local_j;
@@ -1625,12 +2191,14 @@ impl JszModel {
                                     1e-7
                                 };
                                 work[j] = sx_ref[j] + h_step;
-                                let fp = eval_ref(&work);
+                                let rp =
+                                    eval_ref(&work, &mut lp_mat, &mut ws, &mut y_work, &mut vp);
                                 work[j] = sx_ref[j] - h_step;
-                                let fm = eval_ref(&work);
+                                let rm =
+                                    eval_ref(&work, &mut lp_mat, &mut ws, &mut y_work, &mut vm);
                                 work[j] = sx_ref[j];
-                                match (fp, fm) {
-                                    (Ok(vp), Ok(vm)) => {
+                                match (rp, rm) {
+                                    (Ok(()), Ok(())) => {
                                         let dst =
                                             &mut out_slice[local_j * t_len..(local_j + 1) * t_len];
                                         let inv_2h = 1.0 / (2.0 * h_step);
@@ -1880,25 +2448,24 @@ mod tests {
         let s_p_hat = Matrix::identity(k)?.scale(1e-5)?;
         let l_p_fixed = Cholesky::decompose(&s_p_hat)?.lower;
 
-        let weights_t = pca.weights.transpose();
-        let ctx = JszLikelihoodContext {
+        let ctx = JszLikelihoodContext::from_panel_data(
             k,
             m,
             t_trans,
-            d_e: (m - k) as f64,
-            n_max: 120,
-            dt_years: dt,
-            eps_gap: 1e-4,
+            (m - k) as f64,
+            120,
+            dt,
+            1e-4,
             obs_mats,
-            weights: pca.weights,
-            weights_t,
+            pca.weights,
             y_plus,
             p_plus,
             y_bar_plus,
             p_bar_plus,
-            s_p_hat,
-        };
-        let mut ws = JszEvalWorkspace::new(k, m, t_trans, 120)?;
+            s_p_hat.clone(),
+            Cholesky::decompose(&s_p_hat)?.lower,
+        )?;
+        let mut ws = JszEvalWorkspace::new(k, m, 120)?;
 
         // 1. Stage A analytical gradient vs 4-point central diff
         let eta0 = lambda_to_eta(&[0.985, 0.91, 0.72], 1e-4)?;

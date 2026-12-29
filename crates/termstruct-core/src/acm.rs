@@ -14,8 +14,8 @@ use crate::data::{
 };
 use crate::error::{Result, TermstructError};
 use crate::linalg::{
-    axpy_unrolled, chi2_sf, dot_unrolled, normal_sf, resolve_threads, spectral_radius, Cholesky,
-    KahanSum, Matrix, NaturalCubicSpline, Qr, QrWorkspace,
+    axpy_unrolled, chi2_sf, dot_unrolled, fmadd, normal_sf, resolve_threads, spectral_radius,
+    Cholesky, KahanSum, Matrix, NaturalCubicSplineBatch, Qr, QrWorkspace,
 };
 use crate::rng::Xoshiro256StarStar;
 
@@ -550,38 +550,51 @@ impl AcmModel {
             )));
         }
 
-        let need_spline = !mat_to_col.contains_key(&1)
-            || return_maturities_periods
-                .iter()
-                .any(|&n| !mat_to_col.contains_key(&(n - 1)));
-
-        let splines: Vec<Option<NaturalCubicSpline>> = if need_spline {
-            let mut out = Vec::with_capacity(t_obs);
-            for t in 0..t_obs {
-                let row = panel.yields.row(t)?;
-                out.push(Some(NaturalCubicSpline::build(
-                    &panel.maturities_years,
-                    &row,
-                )?));
-            }
-            out
+        let y_slice = panel.yields.as_slice();
+        // Collect unique spline query maturities once (fixed knots across all T_obs rows)
+        let mut query_xs: Vec<f64> = Vec::new();
+        let short_q_idx = if mat_to_col.contains_key(&1) {
+            None
         } else {
-            vec![None; t_obs]
+            let idx = query_xs.len();
+            query_xs.push(dt);
+            Some(idx)
         };
+        let mut ret_q_idx: Vec<Option<usize>> = Vec::with_capacity(n_ret);
+        for &n_per in &return_maturities_periods {
+            if mat_to_col.contains_key(&(n_per - 1)) {
+                ret_q_idx.push(None);
+            } else {
+                let idx = query_xs.len();
+                query_xs.push(((n_per - 1) as f64) * dt);
+                ret_q_idx.push(Some(idx));
+            }
+        }
+        let n_queries = query_xs.len();
+        let mut spline_vals = vec![0.0_f64; t_obs * n_queries];
+        if n_queries > 0 {
+            let mut batch = NaturalCubicSplineBatch::build(&panel.maturities_years, &query_xs)?;
+            for t in 0..t_obs {
+                let row = &y_slice[t * m..(t + 1) * m];
+                let out_row = &mut spline_vals[t * n_queries..(t + 1) * n_queries];
+                batch.eval_row_into(row, out_row);
+            }
+        }
 
         // 1. One-period log short rate r_t = dt * y_t^{(1)}
         let mut short_rates = Vec::with_capacity(t_obs);
-        for (t, sp_opt) in splines.iter().enumerate().take(t_obs) {
-            let y1 = if let Some(&c1) = mat_to_col.get(&1) {
-                panel.yields.get(t, c1)?
-            } else if let Some(sp) = sp_opt {
-                sp.eval(dt)
-            } else {
-                return Err(TermstructError::InvalidInput(
-                    "unable to evaluate 1-period short rate".into(),
-                ));
-            };
-            short_rates.push(dt * y1);
+        if let Some(&c1) = mat_to_col.get(&1) {
+            for t in 0..t_obs {
+                short_rates.push(dt * y_slice[t * m + c1]);
+            }
+        } else if let Some(qi) = short_q_idx {
+            for t in 0..t_obs {
+                short_rates.push(dt * spline_vals[t * n_queries + qi]);
+            }
+        } else {
+            return Err(TermstructError::InvalidInput(
+                "unable to evaluate 1-period short rate".into(),
+            ));
         }
 
         // 2. Excess log returns RX (N x T):
@@ -595,19 +608,23 @@ impl AcmModel {
             let tau_n = (n_per as f64) * dt;
             let tau_nm1 = ((n_per - 1) as f64) * dt;
             let col_nm1 = mat_to_col.get(&(n_per - 1)).copied();
-            for t in 0..t_trans {
-                let p_t_n = -tau_n * panel.yields.get(t, col_n)?;
-                let y_tp1_nm1 = if let Some(c) = col_nm1 {
-                    panel.yields.get(t + 1, c)?
-                } else if let Some(sp) = &splines[t + 1] {
-                    sp.eval(tau_nm1)
-                } else {
-                    return Err(TermstructError::InvalidInput(
-                        "missing spline for coarse-maturity excess return".into(),
-                    ));
-                };
-                let p_tp1_nm1 = -tau_nm1 * y_tp1_nm1;
-                rx_data[i * t_trans + t] = p_tp1_nm1 - p_t_n - short_rates[t];
+            let dst_row = &mut rx_data[i * t_trans..(i + 1) * t_trans];
+            if let Some(c) = col_nm1 {
+                for t in 0..t_trans {
+                    let p_t_n = -tau_n * y_slice[t * m + col_n];
+                    let p_tp1_nm1 = -tau_nm1 * y_slice[(t + 1) * m + c];
+                    dst_row[t] = p_tp1_nm1 - p_t_n - short_rates[t];
+                }
+            } else if let Some(qi) = ret_q_idx[i] {
+                for (t, dst_t) in dst_row.iter_mut().enumerate().take(t_trans) {
+                    let p_t_n = -tau_n * y_slice[t * m + col_n];
+                    let y_tp1_nm1 = spline_vals[(t + 1) * n_queries + qi];
+                    *dst_t = (-tau_nm1 * y_tp1_nm1) - p_t_n - short_rates[t];
+                }
+            } else {
+                return Err(TermstructError::InvalidInput(
+                    "missing spline for coarse-maturity excess return".into(),
+                ));
             }
         }
         let excess_returns = Matrix::from_row_major(n_ret, t_trans, rx_data)?;
@@ -623,14 +640,15 @@ impl AcmModel {
         result.pca = Some(pca);
 
         // Compute observed yield RMSE across panel maturities that lie within 1..=max_maturity_periods
+        let fit_slice = result.decomposition.fitted_yields.as_slice();
+        let n_out = result.decomposition.fitted_yields.cols();
         let mut sq_err = KahanSum::new();
         let mut count = 0usize;
         for (j, &n_per) in mats.iter().enumerate().take(m) {
             if n_per >= 1 && n_per <= self.config.max_maturity_periods {
                 let col_out = n_per - 1;
                 for t in 0..t_obs {
-                    let diff = panel.yields.get(t, j)?
-                        - result.decomposition.fitted_yields.get(t, col_out)?;
+                    let diff = y_slice[t * m + j] - fit_slice[t * n_out + col_out];
                     sq_err.add(diff * diff);
                     count += 1;
                 }
@@ -732,18 +750,21 @@ impl AcmModel {
         let x_minus_aug_t = Matrix::from_row_major(t_trans, k + 1, x_minus_aug_data)?;
         let x_plus_t = Matrix::from_row_major(t_trans, k, x_plus_data)?;
 
-        let qr_step1 = Qr::decompose(&x_minus_aug_t)?;
-        // psi_t is (K + 1) x K: row 0 = mu^T, rows 1..=K = Phi^T
-        let psi_t = qr_step1.solve_ls_mat(&x_plus_t)?;
+        // Solve Step 1 VAR(1) via workspace QR without materializing thin Q
+        let mut qr1_ws = QrWorkspace::new(t_trans, k + 1, k);
+        qr1_ws.factorize_row_major(x_minus_aug_t.as_slice())?;
+        let mut psi_t_data = vec![0.0; (k + 1) * k];
+        qr1_ws.solve_row_major_into(x_plus_t.as_slice(), k, &mut psi_t_data)?;
+        let psi_t = Matrix::from_row_major(k + 1, k, psi_t_data)?;
 
         let mut mu = Vec::with_capacity(k);
         for j in 0..k {
-            mu.push(psi_t.get(0, j)?);
+            mu.push(psi_t.as_slice()[j]);
         }
         let mut phi_data = vec![0.0; k * k];
         for r in 0..k {
             for c in 0..k {
-                phi_data[r * k + c] = psi_t.get(1 + c, r)?;
+                phi_data[r * k + c] = psi_t.as_slice()[(1 + c) * k + r];
             }
         }
         let phi = Matrix::from_row_major(k, k, phi_data)?;
@@ -769,8 +790,10 @@ impl AcmModel {
                 x_all_aug.extend_from_slice(&f_slice[t * k..(t + 1) * k]);
             }
             let x_all_mat = Matrix::from_row_major(t_obs, k + 1, x_all_aug)?;
-            let qr_sr = Qr::decompose(&x_all_mat)?;
-            let coef = qr_sr.solve_ls_vec(short_rates)?;
+            let mut qr_sr = QrWorkspace::new(t_obs, k + 1, 1);
+            qr_sr.factorize_row_major(x_all_mat.as_slice())?;
+            let mut coef = vec![0.0; k + 1];
+            qr_sr.solve_row_major_into(short_rates, 1, &mut coef)?;
             let fitted = x_all_mat.matvec(&coef)?;
             let mut ssr = KahanSum::new();
             for t in 0..t_obs {
@@ -784,7 +807,8 @@ impl AcmModel {
             (coef[0], coef[1..].to_vec(), ssr.value() / denom_sr)
         } else {
             let r_sub = &short_rates[0..t_trans];
-            let coef = qr_step1.solve_ls_vec(r_sub)?;
+            let mut coef = vec![0.0; k + 1];
+            qr1_ws.solve_row_major_into(r_sub, 1, &mut coef)?;
             let fitted = x_minus_aug_t.matvec(&coef)?;
             let mut ssr = KahanSum::new();
             for t in 0..t_trans {
@@ -820,9 +844,12 @@ impl AcmModel {
         let z_t = Matrix::from_row_major(t_trans, p_step2, z_t_data)?;
         let rx_t = excess_returns.transpose(); // T x N
 
-        let qr_step2 = Qr::decompose(&z_t)?;
-        // w_step2 is (2K + 1) x N
-        let w_step2 = qr_step2.solve_ls_mat(&rx_t)?;
+        // Solve Step 2 excess-return regressions via workspace QR without forming thin Q
+        let mut qr2_ws = QrWorkspace::new(t_trans, p_step2, n_ret);
+        qr2_ws.factorize_row_major(z_t.as_slice())?;
+        let mut w_step2_data = vec![0.0; p_step2 * n_ret];
+        qr2_ws.solve_row_major_into(rx_t.as_slice(), n_ret, &mut w_step2_data)?;
+        let w_step2 = Matrix::from_row_major(p_step2, n_ret, w_step2_data)?;
 
         let mut intercept_a = Vec::with_capacity(n_ret);
         for i in 0..n_ret {
@@ -1003,42 +1030,113 @@ impl AcmModel {
 
         let b_slice = loadings.b.as_slice();
         let b_rf_slice = loadings.b_rf.as_slice();
-        let inv_taus: Vec<f64> = maturities_years.iter().map(|&tau| -1.0 / tau).collect();
-        let decomp_workers = if t_obs >= 2048 {
-            resolve_threads(self.config.n_threads, t_obs / 512)
+        // Pre-scale A and B by -1/tau once (eliminates 3 * T_obs * N_max multiplications)
+        let mut a_sc = vec![0.0; n_out];
+        let mut a_rf_sc = vec![0.0; n_out];
+        let mut a_eh_sc = vec![0.0; n_out];
+        let mut b_sc = vec![0.0; n_out * k];
+        let mut b_rf_sc = vec![0.0; n_out * k];
+        for idx in 0..n_out {
+            let inv_tau = -1.0 / maturities_years[idx];
+            a_sc[idx] = inv_tau * loadings.a[idx];
+            a_rf_sc[idx] = inv_tau * loadings.a_rf[idx];
+            a_eh_sc[idx] = inv_tau * loadings.a_eh[idx];
+            for j in 0..k {
+                b_sc[idx * k + j] = inv_tau * b_slice[idx * k + j];
+                b_rf_sc[idx * k + j] = inv_tau * b_rf_slice[idx * k + j];
+            }
+        }
+        let decomp_workers = if t_obs >= 1024 {
+            resolve_threads(self.config.n_threads, (t_obs / 256).max(1))
         } else {
             1
         };
-        if decomp_workers <= 1 {
-            for t in 0..t_obs {
-                let x_t = &f_slice[t * k..(t + 1) * k];
-                let base = t * n_out;
-                for idx in 0..n_out {
-                    let inv_tau = inv_taus[idx];
-                    let b_row = &b_slice[idx * k..(idx + 1) * k];
-                    let b_rf_row = &b_rf_slice[idx * k..(idx + 1) * k];
 
-                    let bx = dot_unrolled(b_row, x_t);
-                    let b_rf_x = dot_unrolled(b_rf_row, x_t);
-
-                    let y_fit = inv_tau * (loadings.a[idx] + bx);
-                    let y_rf = inv_tau * (loadings.a_rf[idx] + b_rf_x);
-                    let y_eh = inv_tau * (loadings.a_eh[idx] + b_rf_x);
-
-                    let pos = base + idx;
-                    fitted_data[pos] = y_fit;
-                    rf_data[pos] = y_rf;
-                    tp_data[pos] = y_fit - y_rf;
-                    eh_data[pos] = y_eh;
+        let fill_decomp_chunk = |f_chunk: &[f64],
+                                 n_rows: usize,
+                                 fit_ch: &mut [f64],
+                                 rf_ch: &mut [f64],
+                                 tp_ch: &mut [f64],
+                                 eh_ch: &mut [f64]| {
+            if k == 5 {
+                for local_t in 0..n_rows {
+                    let xt = &f_chunk[local_t * 5..(local_t + 1) * 5];
+                    let x0 = xt[0];
+                    let x1 = xt[1];
+                    let x2 = xt[2];
+                    let x3 = xt[3];
+                    let x4 = xt[4];
+                    let base = local_t * n_out;
+                    for idx in 0..n_out {
+                        let bo = idx * 5;
+                        let y_fit = fmadd(
+                            b_sc[bo + 4],
+                            x4,
+                            fmadd(
+                                b_sc[bo + 3],
+                                x3,
+                                fmadd(
+                                    b_sc[bo + 2],
+                                    x2,
+                                    fmadd(b_sc[bo + 1], x1, fmadd(b_sc[bo], x0, a_sc[idx])),
+                                ),
+                            ),
+                        );
+                        let b_rf_x = fmadd(
+                            b_rf_sc[bo + 4],
+                            x4,
+                            fmadd(
+                                b_rf_sc[bo + 3],
+                                x3,
+                                fmadd(
+                                    b_rf_sc[bo + 2],
+                                    x2,
+                                    fmadd(b_rf_sc[bo + 1], x1, b_rf_sc[bo] * x0),
+                                ),
+                            ),
+                        );
+                        let y_rf = a_rf_sc[idx] + b_rf_x;
+                        let y_eh = a_eh_sc[idx] + b_rf_x;
+                        let pos = base + idx;
+                        fit_ch[pos] = y_fit;
+                        rf_ch[pos] = y_rf;
+                        tp_ch[pos] = y_fit - y_rf;
+                        eh_ch[pos] = y_eh;
+                    }
+                }
+            } else {
+                for local_t in 0..n_rows {
+                    let x_t = &f_chunk[local_t * k..(local_t + 1) * k];
+                    let base = local_t * n_out;
+                    for idx in 0..n_out {
+                        let b_row = &b_sc[idx * k..(idx + 1) * k];
+                        let b_rf_row = &b_rf_sc[idx * k..(idx + 1) * k];
+                        let y_fit = a_sc[idx] + dot_unrolled(b_row, x_t);
+                        let b_rf_x = dot_unrolled(b_rf_row, x_t);
+                        let y_rf = a_rf_sc[idx] + b_rf_x;
+                        let y_eh = a_eh_sc[idx] + b_rf_x;
+                        let pos = base + idx;
+                        fit_ch[pos] = y_fit;
+                        rf_ch[pos] = y_rf;
+                        tp_ch[pos] = y_fit - y_rf;
+                        eh_ch[pos] = y_eh;
+                    }
                 }
             }
+        };
+
+        if decomp_workers <= 1 {
+            fill_decomp_chunk(
+                f_slice,
+                t_obs,
+                &mut fitted_data,
+                &mut rf_data,
+                &mut tp_data,
+                &mut eh_data,
+            );
         } else {
             let rows_per_worker = t_obs.div_ceil(decomp_workers);
             let elems_per_worker = rows_per_worker * n_out;
-            let a_ref = &loadings.a;
-            let a_rf_ref = &loadings.a_rf;
-            let a_eh_ref = &loadings.a_eh;
-            let inv_ref = &inv_taus;
             std::thread::scope(|s| {
                 let mut row_start = 0usize;
                 for (((fit_ch, rf_ch), tp_ch), eh_ch) in fitted_data
@@ -1050,24 +1148,7 @@ impl AcmModel {
                     let n_rows = fit_ch.len() / n_out;
                     let f_chunk = &f_slice[row_start * k..(row_start + n_rows) * k];
                     s.spawn(move || {
-                        for local_t in 0..n_rows {
-                            let x_t = &f_chunk[local_t * k..(local_t + 1) * k];
-                            let base = local_t * n_out;
-                            for idx in 0..n_out {
-                                let inv_tau = inv_ref[idx];
-                                let b_row = &b_slice[idx * k..(idx + 1) * k];
-                                let b_rf_row = &b_rf_slice[idx * k..(idx + 1) * k];
-                                let y_fit = inv_tau * (a_ref[idx] + dot_unrolled(b_row, x_t));
-                                let b_rf_x = dot_unrolled(b_rf_row, x_t);
-                                let y_rf = inv_tau * (a_rf_ref[idx] + b_rf_x);
-                                let y_eh = inv_tau * (a_eh_ref[idx] + b_rf_x);
-                                let pos = base + idx;
-                                fit_ch[pos] = y_fit;
-                                rf_ch[pos] = y_rf;
-                                tp_ch[pos] = y_fit - y_rf;
-                                eh_ch[pos] = y_eh;
-                            }
-                        }
+                        fill_decomp_chunk(f_chunk, n_rows, fit_ch, rf_ch, tp_ch, eh_ch);
                     });
                     row_start += n_rows;
                 }

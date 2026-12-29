@@ -1730,14 +1730,18 @@ def main() -> None:
     parity_csv = data_dir / "parity.csv"
     scale_csv = data_dir / "scale.csv"
 
+    parity_suite = run_suite(parity_csv, runs=1, compute_se=not args.no_se)
+    scale_suite = run_suite(scale_csv, runs=args.scale_runs, compute_se=not args.no_se)
+
     results = {
         "engine": "python",
         "numpy_version": np.__version__,
         "scipy_version": __import__("scipy").__version__,
         "pandas_version": pd.__version__,
         "compute_se": not args.no_se,
-        "parity": run_suite(parity_csv, runs=1, compute_se=not args.no_se),
-        "scale": run_suite(scale_csv, runs=args.scale_runs, compute_se=not args.no_se),
+        "scale_ms_median": float(scale_suite["median_ms"]),
+        "parity": parity_suite,
+        "scale": scale_suite,
     }
 
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -320,6 +320,10 @@ fn cli_bench_command_outputs_cold_and_warm_timings() -> Result<()> {
     assert!(stdout.contains("\"cold_e2e_ms\""));
     assert!(stdout.contains("\"warm_runs_ms\""));
     assert!(stdout.contains("\"median_ms\""));
+    assert!(stdout.contains("\"scale_ms_median\""));
+    assert!(stdout.contains("\"threads_scaling\""));
+    assert!(stdout.contains("\"threads_1_ms\""));
+    assert!(stdout.contains("\"threads_n_ms\""));
     assert!(stdout.contains("\"min_ms\""));
     assert!(stdout.contains("\"max_ms\""));
     assert!(stdout.contains("\"mean_ms\""));

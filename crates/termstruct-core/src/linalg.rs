@@ -157,19 +157,48 @@ impl Matrix {
         Ok(out)
     }
 
-    /// Returns the transpose `self^T`.
+    /// Returns the transpose `self^T` using cache-blocked 32x32 tiling.
     pub fn transpose(&self) -> Self {
         let mut out = vec![0.0; self.data.len()];
-        for r in 0..self.rows {
-            let row_offset = r * self.cols;
-            for c in 0..self.cols {
-                out[c * self.rows + r] = self.data[row_offset + c];
-            }
-        }
+        self.transpose_into_slice(&mut out);
         Self {
             rows: self.cols,
             cols: self.rows,
             data: out,
+        }
+    }
+
+    /// Writes `self^T` into pre-allocated row-major slice `dst` (`len == rows * cols`)
+    /// using cache-blocked 32x32 tiling to avoid strided write misses.
+    #[inline]
+    pub(crate) fn transpose_into_slice(&self, dst: &mut [f64]) {
+        const BLOCK: usize = 32;
+        let rows = self.rows;
+        let cols = self.cols;
+        if rows <= BLOCK && cols <= BLOCK {
+            for r in 0..rows {
+                let row_offset = r * cols;
+                for c in 0..cols {
+                    dst[c * rows + r] = self.data[row_offset + c];
+                }
+            }
+            return;
+        }
+        let mut r0 = 0usize;
+        while r0 < rows {
+            let r_end = (r0 + BLOCK).min(rows);
+            let mut c0 = 0usize;
+            while c0 < cols {
+                let c_end = (c0 + BLOCK).min(cols);
+                for r in r0..r_end {
+                    let row_offset = r * cols;
+                    for c in c0..c_end {
+                        dst[c * rows + r] = self.data[row_offset + c];
+                    }
+                }
+                c0 = c_end;
+            }
+            r0 = r_end;
         }
     }
 
@@ -243,19 +272,24 @@ impl Matrix {
         let k_dim = self.cols;
         let n = rhs.cols;
         out.data.fill(0.0);
-        // Cache-friendly i-k-j order with 4x unrolled SIMD FMA inner accumulation
-        for i in 0..m {
-            let a_row = i * k_dim;
-            let c_row = i * n;
-            let out_slice = &mut out.data[c_row..c_row + n];
-            for k in 0..k_dim {
-                let aik = self.data[a_row + k];
-                if aik == 0.0 {
-                    continue;
+        // Use fast unblocked i-k-j for small matrices that fit entirely in L1d, and
+        // cache-blocked (64x64x64) 4x4 register-tiled FMA-friendly micro-kernel for larger panels.
+        if m * k_dim + k_dim * n + m * n <= 4096 || m < 4 || n < 4 {
+            for i in 0..m {
+                let a_row = i * k_dim;
+                let c_row = i * n;
+                let out_slice = &mut out.data[c_row..c_row + n];
+                for k in 0..k_dim {
+                    let aik = self.data[a_row + k];
+                    if aik == 0.0 {
+                        continue;
+                    }
+                    let b_row = k * n;
+                    axpy_unrolled(aik, &rhs.data[b_row..b_row + n], out_slice);
                 }
-                let b_row = k * n;
-                axpy_unrolled(aik, &rhs.data[b_row..b_row + n], out_slice);
             }
+        } else {
+            matmul_blocked_kernel(m, k_dim, n, &self.data, &rhs.data, &mut out.data);
         }
         if out.data.iter().any(|v| !v.is_finite()) {
             return Err(TermstructError::NumericalInstability(
@@ -479,6 +513,158 @@ pub fn resolve_threads(requested: usize, work_items: usize) -> usize {
     avail.min(cap).max(1)
 }
 
+/// Fast FMA-friendly multiply-add helper: emits hardware `fma` when the target guarantees it
+/// (`-C target-feature=+fma` / `-C target-cpu=native`), and avoids slow software libm `fma()`
+/// on generic x86_64 baselines while preserving LLVM contraction opportunities.
+#[inline(always)]
+pub(crate) fn fmadd(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(target_feature = "fma")]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(target_feature = "fma"))]
+    {
+        a * b + c
+    }
+}
+
+/// Cache-blocked (BM=64, BK=64, BN=64) dense GEMM kernel with 4x4 register-tiled micro-kernel.
+/// Strictly IEEE-754 finite-preserving with zero external dependencies and zero unsafe code.
+fn matmul_blocked_kernel(m: usize, k_dim: usize, n: usize, a: &[f64], b: &[f64], c: &mut [f64]) {
+    const BM: usize = 64;
+    const BK: usize = 64;
+    const BN: usize = 64;
+
+    let mut i0 = 0usize;
+    while i0 < m {
+        let i_end = (i0 + BM).min(m);
+        let mut k0 = 0usize;
+        while k0 < k_dim {
+            let k_end = (k0 + BK).min(k_dim);
+            let mut j0 = 0usize;
+            while j0 < n {
+                let j_end = (j0 + BN).min(n);
+
+                let mut i = i0;
+                while i + 4 <= i_end {
+                    let a_r0 = i * k_dim;
+                    let a_r1 = (i + 1) * k_dim;
+                    let a_r2 = (i + 2) * k_dim;
+                    let a_r3 = (i + 3) * k_dim;
+                    let c_r0 = i * n;
+                    let c_r1 = (i + 1) * n;
+                    let c_r2 = (i + 2) * n;
+                    let c_r3 = (i + 3) * n;
+
+                    let mut j = j0;
+                    while j + 4 <= j_end {
+                        let mut c00 = c[c_r0 + j];
+                        let mut c01 = c[c_r0 + j + 1];
+                        let mut c02 = c[c_r0 + j + 2];
+                        let mut c03 = c[c_r0 + j + 3];
+                        let mut c10 = c[c_r1 + j];
+                        let mut c11 = c[c_r1 + j + 1];
+                        let mut c12 = c[c_r1 + j + 2];
+                        let mut c13 = c[c_r1 + j + 3];
+                        let mut c20 = c[c_r2 + j];
+                        let mut c21 = c[c_r2 + j + 1];
+                        let mut c22 = c[c_r2 + j + 2];
+                        let mut c23 = c[c_r2 + j + 3];
+                        let mut c30 = c[c_r3 + j];
+                        let mut c31 = c[c_r3 + j + 1];
+                        let mut c32 = c[c_r3 + j + 2];
+                        let mut c33 = c[c_r3 + j + 3];
+
+                        for k in k0..k_end {
+                            let b_off = k * n + j;
+                            let b0 = b[b_off];
+                            let b1 = b[b_off + 1];
+                            let b2 = b[b_off + 2];
+                            let b3 = b[b_off + 3];
+
+                            let a0 = a[a_r0 + k];
+                            c00 = fmadd(a0, b0, c00);
+                            c01 = fmadd(a0, b1, c01);
+                            c02 = fmadd(a0, b2, c02);
+                            c03 = fmadd(a0, b3, c03);
+
+                            let a1 = a[a_r1 + k];
+                            c10 = fmadd(a1, b0, c10);
+                            c11 = fmadd(a1, b1, c11);
+                            c12 = fmadd(a1, b2, c12);
+                            c13 = fmadd(a1, b3, c13);
+
+                            let a2 = a[a_r2 + k];
+                            c20 = fmadd(a2, b0, c20);
+                            c21 = fmadd(a2, b1, c21);
+                            c22 = fmadd(a2, b2, c22);
+                            c23 = fmadd(a2, b3, c23);
+
+                            let a3 = a[a_r3 + k];
+                            c30 = fmadd(a3, b0, c30);
+                            c31 = fmadd(a3, b1, c31);
+                            c32 = fmadd(a3, b2, c32);
+                            c33 = fmadd(a3, b3, c33);
+                        }
+
+                        c[c_r0 + j] = c00;
+                        c[c_r0 + j + 1] = c01;
+                        c[c_r0 + j + 2] = c02;
+                        c[c_r0 + j + 3] = c03;
+                        c[c_r1 + j] = c10;
+                        c[c_r1 + j + 1] = c11;
+                        c[c_r1 + j + 2] = c12;
+                        c[c_r1 + j + 3] = c13;
+                        c[c_r2 + j] = c20;
+                        c[c_r2 + j + 1] = c21;
+                        c[c_r2 + j + 2] = c22;
+                        c[c_r2 + j + 3] = c23;
+                        c[c_r3 + j] = c30;
+                        c[c_r3 + j + 1] = c31;
+                        c[c_r3 + j + 2] = c32;
+                        c[c_r3 + j + 3] = c33;
+
+                        j += 4;
+                    }
+                    // Remaining columns (< 4) for this 4-row strip
+                    for ir in i..(i + 4) {
+                        let a_row = ir * k_dim;
+                        let c_row = ir * n;
+                        for k in k0..k_end {
+                            let aik = a[a_row + k];
+                            if aik == 0.0 {
+                                continue;
+                            }
+                            let b_row = k * n;
+                            for jj in j..j_end {
+                                c[c_row + jj] = fmadd(aik, b[b_row + jj], c[c_row + jj]);
+                            }
+                        }
+                    }
+                    i += 4;
+                }
+                // Remaining rows (< 4)
+                for ir in i..i_end {
+                    let a_row = ir * k_dim;
+                    let c_row = ir * n;
+                    let out_tile = &mut c[c_row + j0..c_row + j_end];
+                    for k in k0..k_end {
+                        let aik = a[a_row + k];
+                        if aik == 0.0 {
+                            continue;
+                        }
+                        let b_row = k * n;
+                        axpy_unrolled(aik, &b[b_row + j0..b_row + j_end], out_tile);
+                    }
+                }
+                j0 = j_end;
+            }
+            k0 = k_end;
+        }
+        i0 = i_end;
+    }
+}
+
 /// Fast 4x-unrolled inner product `x^T y` over equal-length slices, structured so LLVM
 /// auto-vectorizes into dual-issue AVX2 / Apple Silicon NEON FMA instructions.
 #[inline]
@@ -491,14 +677,14 @@ pub fn dot_unrolled(x: &[f64], y: &[f64]) -> f64 {
     let mut acc2 = 0.0_f64;
     let mut acc3 = 0.0_f64;
     for (a, b) in (&mut xc).zip(&mut yc) {
-        acc0 += a[0] * b[0];
-        acc1 += a[1] * b[1];
-        acc2 += a[2] * b[2];
-        acc3 += a[3] * b[3];
+        acc0 = fmadd(a[0], b[0], acc0);
+        acc1 = fmadd(a[1], b[1], acc1);
+        acc2 = fmadd(a[2], b[2], acc2);
+        acc3 = fmadd(a[3], b[3], acc3);
     }
     let mut rem = 0.0_f64;
     for (&a, &b) in xc.remainder().iter().zip(yc.remainder().iter()) {
-        rem += a * b;
+        rem = fmadd(a, b, rem);
     }
     ((acc0 + acc1) + (acc2 + acc3)) + rem
 }
@@ -510,13 +696,13 @@ pub(crate) fn axpy_unrolled(alpha: f64, x: &[f64], y: &mut [f64]) {
     let mut xc = x[..n].chunks_exact(4);
     let mut yc = y[..n].chunks_exact_mut(4);
     for (a, b) in (&mut xc).zip(&mut yc) {
-        b[0] += alpha * a[0];
-        b[1] += alpha * a[1];
-        b[2] += alpha * a[2];
-        b[3] += alpha * a[3];
+        b[0] = fmadd(alpha, a[0], b[0]);
+        b[1] = fmadd(alpha, a[1], b[1]);
+        b[2] = fmadd(alpha, a[2], b[2]);
+        b[3] = fmadd(alpha, a[3], b[3]);
     }
     for (&a, b) in xc.remainder().iter().zip(yc.into_remainder().iter_mut()) {
-        *b += alpha * a;
+        *b = fmadd(alpha, a, *b);
     }
 }
 
@@ -803,6 +989,250 @@ impl Cholesky {
         let eye = Matrix::identity(self.lower.rows)?;
         self.solve_mat(&eye)
     }
+}
+
+/// Reusable zero-allocation workspace for repeated square matrix LU inversion and determinant
+/// evaluation (e.g. inside JSZ BFGS and Fisher Hessian loops).
+pub(crate) struct LuWorkspace {
+    n: usize,
+    lu: Vec<f64>,
+    piv: Vec<usize>,
+    row_scale: Vec<f64>,
+}
+
+impl LuWorkspace {
+    pub(crate) fn new(n: usize) -> Self {
+        Self {
+            n,
+            lu: vec![0.0; n * n],
+            piv: vec![0usize; n],
+            row_scale: vec![0.0; n],
+        }
+    }
+
+    /// Factorizes square row-major matrix `a` and writes `a^{-1}` into `inv_out`, returning
+    /// `det(a)` with zero heap allocations.
+    pub(crate) fn det_and_inverse_into(
+        &mut self,
+        a: &Matrix,
+        inv_out: &mut Matrix,
+        context: &'static str,
+    ) -> Result<f64> {
+        let n = self.n;
+        if a.rows != n || a.cols != n || inv_out.rows != n || inv_out.cols != n {
+            return Err(TermstructError::DimensionMismatch {
+                context: context.into(),
+                expected: format!("{n}x{n}"),
+                actual: format!(
+                    "a={}x{}, inv={}x{}",
+                    a.rows, a.cols, inv_out.rows, inv_out.cols
+                ),
+            });
+        }
+        // Fast exact closed-form Cramer/cofactor path for 3x3 (canonical JSZ K = 3)
+        if n == 3 {
+            let d = &a.data;
+            let c00 = d[4] * d[8] - d[5] * d[7];
+            let c01 = -(d[3] * d[8] - d[5] * d[6]);
+            let c02 = d[3] * d[7] - d[4] * d[6];
+            let det = d[0] * c00 + d[1] * c01 + d[2] * c02;
+            let norm_inf = (d[0].abs() + d[1].abs() + d[2].abs())
+                .max(d[3].abs() + d[4].abs() + d[5].abs())
+                .max(d[6].abs() + d[7].abs() + d[8].abs());
+            if !det.is_finite()
+                || norm_inf == 0.0
+                || det.abs() < 1e-14 * norm_inf * norm_inf * norm_inf
+            {
+                return Err(TermstructError::SingularMatrix {
+                    context: context.into(),
+                    pivot: det,
+                });
+            }
+            let inv_det = 1.0 / det;
+            let o = &mut inv_out.data;
+            o[0] = c00 * inv_det;
+            o[1] = -(d[1] * d[8] - d[2] * d[7]) * inv_det;
+            o[2] = (d[1] * d[5] - d[2] * d[4]) * inv_det;
+            o[3] = c01 * inv_det;
+            o[4] = (d[0] * d[8] - d[2] * d[6]) * inv_det;
+            o[5] = -(d[0] * d[5] - d[2] * d[3]) * inv_det;
+            o[6] = c02 * inv_det;
+            o[7] = -(d[0] * d[7] - d[1] * d[6]) * inv_det;
+            o[8] = (d[0] * d[4] - d[1] * d[3]) * inv_det;
+            return Ok(det);
+        }
+
+        self.lu.copy_from_slice(&a.data);
+        for i in 0..n {
+            self.piv[i] = i;
+            let mut rmax = 0.0_f64;
+            let off = i * n;
+            for j in 0..n {
+                rmax = rmax.max(self.lu[off + j].abs());
+            }
+            if rmax == 0.0 {
+                return Err(TermstructError::SingularMatrix {
+                    context: context.into(),
+                    pivot: 0.0,
+                });
+            }
+            self.row_scale[i] = 1.0 / rmax;
+        }
+        let mut piv_sign = 1.0_f64;
+        for k in 0..n {
+            let mut p_row = k;
+            let mut best_score = -1.0_f64;
+            for i in k..n {
+                let score = self.lu[i * n + k].abs() * self.row_scale[i];
+                if score > best_score {
+                    best_score = score;
+                    p_row = i;
+                }
+            }
+            if p_row != k {
+                for j in 0..n {
+                    self.lu.swap(k * n + j, p_row * n + j);
+                }
+                self.piv.swap(k, p_row);
+                self.row_scale.swap(k, p_row);
+                piv_sign = -piv_sign;
+            }
+            let pivot = self.lu[k * n + k];
+            if !pivot.is_finite() || best_score <= 1e-14 || pivot == 0.0 {
+                return Err(TermstructError::SingularMatrix {
+                    context: context.into(),
+                    pivot,
+                });
+            }
+            for i in (k + 1)..n {
+                let mult = self.lu[i * n + k] / pivot;
+                self.lu[i * n + k] = mult;
+                if mult != 0.0 && k + 1 < n {
+                    let (top, bot) = self.lu.split_at_mut(i * n);
+                    axpy_unrolled(
+                        -mult,
+                        &top[k * n + (k + 1)..k * n + n],
+                        &mut bot[(k + 1)..n],
+                    );
+                }
+            }
+        }
+        let mut det = piv_sign;
+        for i in 0..n {
+            det *= self.lu[i * n + i];
+        }
+        if !det.is_finite() {
+            return Err(TermstructError::NumericalInstability(
+                "overflow in LuWorkspace::det_and_inverse_into".into(),
+            ));
+        }
+        inv_out.data.fill(0.0);
+        for i in 0..n {
+            inv_out.data[i * n + self.piv[i]] = 1.0;
+        }
+        for i in 1..n {
+            let (prev_rows, cur_and_rest) = inv_out.data.split_at_mut(i * n);
+            let cur_row = &mut cur_and_rest[..n];
+            let lu_row = i * n;
+            for k in 0..i {
+                let lik = self.lu[lu_row + k];
+                if lik != 0.0 {
+                    axpy_unrolled(-lik, &prev_rows[k * n..(k + 1) * n], cur_row);
+                }
+            }
+        }
+        let mut u_scale = 0.0_f64;
+        for i in 0..n {
+            u_scale = u_scale.max(self.lu[i * n + i].abs());
+        }
+        let u_tol = 1e-15 * u_scale;
+        for i in (0..n).rev() {
+            let diag = self.lu[i * n + i];
+            if !diag.is_finite() || u_scale == 0.0 || diag.abs() <= u_tol {
+                return Err(TermstructError::SingularMatrix {
+                    context: context.into(),
+                    pivot: diag,
+                });
+            }
+            let (up_to_ip1, after_i) = inv_out.data.split_at_mut((i + 1) * n);
+            let cur_row = &mut up_to_ip1[i * n..(i + 1) * n];
+            for k in (i + 1)..n {
+                let uik = self.lu[i * n + k];
+                if uik != 0.0 {
+                    let rel = k - (i + 1);
+                    axpy_unrolled(-uik, &after_i[rel * n..(rel + 1) * n], cur_row);
+                }
+            }
+            let inv_diag = 1.0 / diag;
+            for v in cur_row.iter_mut() {
+                *v *= inv_diag;
+            }
+        }
+        Ok(det)
+    }
+}
+
+/// Fast zero-check 3x3 row-major matrix multiply `dst = a * b` (exact left-to-right IEEE-754 order).
+#[inline(always)]
+pub(crate) fn matmul_3x3_into(a: &[f64], b: &[f64], dst: &mut [f64]) {
+    let (a00, a01, a02) = (a[0], a[1], a[2]);
+    let (a10, a11, a12) = (a[3], a[4], a[5]);
+    let (a20, a21, a22) = (a[6], a[7], a[8]);
+    let (b00, b01, b02) = (b[0], b[1], b[2]);
+    let (b10, b11, b12) = (b[3], b[4], b[5]);
+    let (b20, b21, b22) = (b[6], b[7], b[8]);
+    dst[0] = (a00 * b00 + a01 * b10) + a02 * b20;
+    dst[1] = (a00 * b01 + a01 * b11) + a02 * b21;
+    dst[2] = (a00 * b02 + a01 * b12) + a02 * b22;
+    dst[3] = (a10 * b00 + a11 * b10) + a12 * b20;
+    dst[4] = (a10 * b01 + a11 * b11) + a12 * b21;
+    dst[5] = (a10 * b02 + a11 * b12) + a12 * b22;
+    dst[6] = (a20 * b00 + a21 * b10) + a22 * b20;
+    dst[7] = (a20 * b01 + a21 * b11) + a22 * b21;
+    dst[8] = (a20 * b02 + a21 * b12) + a22 * b22;
+}
+
+/// Fast zero-check 3x3 row-major matrix-vector multiply returning `[f64; 3]` (exact left-to-right order).
+#[inline(always)]
+pub(crate) fn matvec_3x3(a: &[f64], x: &[f64]) -> [f64; 3] {
+    let (x0, x1, x2) = (x[0], x[1], x[2]);
+    [
+        (a[0] * x0 + a[1] * x1) + a[2] * x2,
+        (a[3] * x0 + a[4] * x1) + a[5] * x2,
+        (a[6] * x0 + a[7] * x1) + a[8] * x2,
+    ]
+}
+
+/// Inverts a lower-triangular `n x n` matrix `L` into `out` (`n x n`) with zero allocations.
+pub(crate) fn invert_lower_triangular_into(l: &Matrix, out: &mut Matrix) -> Result<()> {
+    let n = l.rows;
+    if l.cols != n || out.rows != n || out.cols != n {
+        return Err(TermstructError::DimensionMismatch {
+            context: "linalg::invert_lower_triangular_into".into(),
+            expected: format!("{n}x{n}"),
+            actual: format!("l={}x{}, out={}x{}", l.rows, l.cols, out.rows, out.cols),
+        });
+    }
+    out.data.fill(0.0);
+    for i in 0..n {
+        let diag = l.data[i * n + i];
+        if !diag.is_finite() || diag.abs() <= 1e-30 {
+            return Err(TermstructError::SingularMatrix {
+                context: "linalg::invert_lower_triangular_into".into(),
+                pivot: diag,
+            });
+        }
+        let inv_diag = 1.0 / diag;
+        out.data[i * n + i] = inv_diag;
+        for j in 0..i {
+            let mut s = 0.0_f64;
+            for k in j..i {
+                s = fmadd(l.data[i * n + k], out.data[k * n + j], s);
+            }
+            out.data[i * n + j] = -s * inv_diag;
+        }
+    }
+    Ok(())
 }
 
 /// LU factorization with partial pivoting (`P A = L U`) for general square matrices.
@@ -1682,22 +2112,22 @@ pub fn spectral_radius(a: &Matrix) -> Result<f64> {
         return Ok(a.data[0].abs());
     }
 
-    // 1. Reduce A to upper Hessenberg form H via Householder similarity transforms
+    // 1. Reduce A to upper Hessenberg form H via Householder similarity transforms (reusable buffers)
     let mut h = a.data.clone();
+    let mut v_buf = vec![0.0_f64; n];
     for k in 0..(n.saturating_sub(2)) {
         let len = n - k - 1;
-        let mut x = Vec::with_capacity(len);
-        for i in (k + 1)..n {
-            x.push(h[i * n + k]);
+        let v = &mut v_buf[..len];
+        for (i, dst) in v.iter_mut().enumerate() {
+            *dst = h[(k + 1 + i) * n + k];
         }
-        let norm_x = norm2(&x);
+        let norm_x = norm2(v);
         if norm_x == 0.0 {
             continue;
         }
-        let sign = if x[0] >= 0.0 { 1.0 } else { -1.0 };
-        let mut v = x;
+        let sign = if v[0] >= 0.0 { 1.0 } else { -1.0 };
         v[0] += sign * norm_x;
-        let v_sq = dot(&v, &v)?;
+        let v_sq = dot_unrolled(v, v);
         if v_sq == 0.0 {
             continue;
         }
@@ -1705,23 +2135,20 @@ pub fn spectral_radius(a: &Matrix) -> Result<f64> {
         // Left multiply: H[k+1..n, k..n] -= beta v (v^T H[k+1..n, k..n])
         for j in k..n {
             let mut s = 0.0;
-            for i in 0..len {
-                s += v[i] * h[(k + 1 + i) * n + j];
+            for (i, &vi) in v.iter().enumerate() {
+                s = fmadd(vi, h[(k + 1 + i) * n + j], s);
             }
             let c = beta * s;
-            for i in 0..len {
-                h[(k + 1 + i) * n + j] -= c * v[i];
+            for (i, &vi) in v.iter().enumerate() {
+                h[(k + 1 + i) * n + j] = fmadd(-c, vi, h[(k + 1 + i) * n + j]);
             }
         }
         // Right multiply: H[0..n, k+1..n] -= beta (H[0..n, k+1..n] v) v^T
         for i in 0..n {
-            let mut s = 0.0;
-            for j in 0..len {
-                s += h[i * n + (k + 1 + j)] * v[j];
-            }
-            let c = beta * s;
-            for j in 0..len {
-                h[i * n + (k + 1 + j)] -= c * v[j];
+            let row_off = i * n + k + 1;
+            let c = beta * dot_unrolled(&h[row_off..row_off + len], v);
+            if c != 0.0 {
+                axpy_unrolled(-c, v, &mut h[row_off..row_off + len]);
             }
         }
         for i in (k + 2)..n {
@@ -1825,46 +2252,48 @@ pub fn spectral_radius(a: &Matrix) -> Result<f64> {
         let mut q = h10 * (h00 + h11 - s_tr);
         let mut r = h10 * h21;
 
-        // Bulge chasing down [lo..=hi]
+        // Bulge chasing down [lo..=hi] using stack array (zero inner-loop heap allocations)
         for k in lo..=(hi - 1) {
             let is_last = k == hi - 1;
             let v_len = if is_last { 2 } else { 3 };
-            let mut v = if is_last { vec![p, q] } else { vec![p, q, r] };
-            let v_scale = norm_inf(&v);
+            let mut v_arr = [p, q, if is_last { 0.0 } else { r }];
+            let v = &mut v_arr[..v_len];
+            let v_scale = norm_inf(v);
             if v_scale == 0.0 {
                 break;
             }
-            for elem in &mut v {
-                *elem /= v_scale;
+            let inv_scale = 1.0 / v_scale;
+            for elem in v.iter_mut() {
+                *elem *= inv_scale;
             }
-            let nv = norm2(&v);
+            let nv = norm2(v);
             let sign = if v[0] >= 0.0 { 1.0 } else { -1.0 };
             v[0] += sign * nv;
-            let vsq = dot(&v, &v)?;
+            let vsq = dot_unrolled(v, v);
             if vsq > 0.0 {
                 let beta = 2.0 / vsq;
                 let col_start = if k > lo { k - 1 } else { lo };
                 // Left multiply rows k..k+v_len
                 for j in col_start..=hi {
                     let mut acc = 0.0;
-                    for i in 0..v_len {
-                        acc += v[i] * h[(k + i) * n + j];
+                    for (i, &vi) in v.iter().enumerate() {
+                        acc = fmadd(vi, h[(k + i) * n + j], acc);
                     }
                     let c = beta * acc;
-                    for i in 0..v_len {
-                        h[(k + i) * n + j] -= c * v[i];
+                    for (i, &vi) in v.iter().enumerate() {
+                        h[(k + i) * n + j] = fmadd(-c, vi, h[(k + i) * n + j]);
                     }
                 }
                 // Right multiply cols k..k+v_len
                 let row_end = (k + 3).min(hi);
                 for i in lo..=row_end {
                     let mut acc = 0.0;
-                    for j in 0..v_len {
-                        acc += h[i * n + (k + j)] * v[j];
+                    for (j, &vj) in v.iter().enumerate() {
+                        acc = fmadd(h[i * n + (k + j)], vj, acc);
                     }
                     let c = beta * acc;
-                    for j in 0..v_len {
-                        h[i * n + (k + j)] -= c * v[j];
+                    for (j, &vj) in v.iter().enumerate() {
+                        h[i * n + (k + j)] = fmadd(-c, vj, h[i * n + (k + j)]);
                     }
                 }
             }
@@ -2106,6 +2535,167 @@ impl NaturalCubicSpline {
         a * self.ys[idx]
             + b * self.ys[idx + 1]
             + ((a * a * a - a) * self.m2[idx] + (b * b * b - b) * self.m2[idx + 1]) * (h * h) / 6.0
+    }
+}
+
+/// Precomputed query plan for [`NaturalCubicSplineBatch`].
+#[derive(Debug, Clone, Copy)]
+enum SplineQuery {
+    Left {
+        dx: f64,
+        h: f64,
+    },
+    Right {
+        dx: f64,
+        h: f64,
+    },
+    Exact {
+        idx: usize,
+    },
+    Interior {
+        idx: usize,
+        a: f64,
+        b: f64,
+        ca: f64,
+        cb: f64,
+    },
+}
+
+/// Fixed-knot batched natural cubic spline evaluator: factorizes the tridiagonal system
+/// and resolves query intervals ONCE, then evaluates any number of rows with zero
+/// per-row heap allocations.
+pub(crate) struct NaturalCubicSplineBatch {
+    n: usize,
+    h: Vec<f64>,
+    w_lu: Vec<f64>,
+    eff_diag: Vec<f64>,
+    upper: Vec<f64>,
+    rhs_buf: Vec<f64>,
+    m2_buf: Vec<f64>,
+    queries: Vec<SplineQuery>,
+}
+
+impl NaturalCubicSplineBatch {
+    /// Builds a batched spline evaluator for strictly increasing knots `xs` and query points `qs`.
+    pub(crate) fn build(xs: &[f64], qs: &[f64]) -> Result<Self> {
+        let n = xs.len();
+        if n < 2 {
+            return Err(TermstructError::InvalidInput(
+                "NaturalCubicSplineBatch requires at least 2 knots".into(),
+            ));
+        }
+        for i in 0..n {
+            if !xs[i].is_finite() {
+                return Err(TermstructError::InvalidInput(
+                    "NaturalCubicSplineBatch knots must be finite".into(),
+                ));
+            }
+            if i > 0 && xs[i] <= xs[i - 1] {
+                return Err(TermstructError::InvalidMaturity(
+                    "NaturalCubicSplineBatch knots must be strictly increasing".into(),
+                ));
+            }
+        }
+        let h: Vec<f64> = (0..(n - 1)).map(|i| xs[i + 1] - xs[i]).collect();
+        let k = n.saturating_sub(2);
+        let mut w_lu = vec![0.0; k];
+        let mut eff_diag = vec![0.0; k];
+        let mut upper = vec![0.0; k];
+        if k > 0 {
+            for i in 0..k {
+                eff_diag[i] = 2.0 * (h[i] + h[i + 1]);
+                upper[i] = h[i + 1];
+            }
+            for i in 1..k {
+                let w = h[i] / eff_diag[i - 1];
+                w_lu[i] = w;
+                eff_diag[i] -= w * upper[i - 1];
+            }
+        }
+        let mut queries = Vec::with_capacity(qs.len());
+        for &x in qs {
+            let q = if x <= xs[0] {
+                SplineQuery::Left {
+                    dx: x - xs[0],
+                    h: h[0],
+                }
+            } else if x >= xs[n - 1] {
+                SplineQuery::Right {
+                    dx: x - xs[n - 1],
+                    h: h[n - 2],
+                }
+            } else {
+                match xs.binary_search_by(|v| v.total_cmp(&x)) {
+                    Ok(exact) => SplineQuery::Exact { idx: exact },
+                    Err(ins) => {
+                        let idx = ins - 1;
+                        let hi = h[idx];
+                        let a = (xs[idx + 1] - x) / hi;
+                        let b = (x - xs[idx]) / hi;
+                        let scale = (hi * hi) / 6.0;
+                        SplineQuery::Interior {
+                            idx,
+                            a,
+                            b,
+                            ca: (a * a * a - a) * scale,
+                            cb: (b * b * b - b) * scale,
+                        }
+                    }
+                }
+            };
+            queries.push(q);
+        }
+        Ok(Self {
+            n,
+            h,
+            w_lu,
+            eff_diag,
+            upper,
+            rhs_buf: vec![0.0; k],
+            m2_buf: vec![0.0; n],
+            queries,
+        })
+    }
+
+    /// Evaluates all precomputed queries on row `ys` (`len == n`) into `out` (`len == queries.len()`).
+    #[inline]
+    pub(crate) fn eval_row_into(&mut self, ys: &[f64], out: &mut [f64]) {
+        let n = self.n;
+        let k = n.saturating_sub(2);
+        if k > 0 {
+            for i in 0..k {
+                self.rhs_buf[i] = 6.0
+                    * ((ys[i + 2] - ys[i + 1]) / self.h[i + 1] - (ys[i + 1] - ys[i]) / self.h[i]);
+            }
+            for i in 1..k {
+                self.rhs_buf[i] -= self.w_lu[i] * self.rhs_buf[i - 1];
+            }
+            self.m2_buf[0] = 0.0;
+            self.m2_buf[n - 1] = 0.0;
+            self.m2_buf[n - 2] = self.rhs_buf[k - 1] / self.eff_diag[k - 1];
+            for i in (0..(k - 1)).rev() {
+                self.m2_buf[i + 1] =
+                    (self.rhs_buf[i] - self.upper[i] * self.m2_buf[i + 2]) / self.eff_diag[i];
+            }
+        }
+        for (dst, &q) in out.iter_mut().zip(self.queries.iter()) {
+            *dst = match q {
+                SplineQuery::Left { dx, h } => {
+                    let slope = (ys[1] - ys[0]) / h - (h / 6.0) * self.m2_buf[1];
+                    ys[0] + slope * dx
+                }
+                SplineQuery::Right { dx, h } => {
+                    let slope = (ys[n - 1] - ys[n - 2]) / h + (h / 6.0) * self.m2_buf[n - 2];
+                    ys[n - 1] + slope * dx
+                }
+                SplineQuery::Exact { idx } => ys[idx],
+                SplineQuery::Interior { idx, a, b, ca, cb } => {
+                    a * ys[idx]
+                        + b * ys[idx + 1]
+                        + (ca * self.m2_buf[idx] + cb * self.m2_buf[idx + 1])
+                }
+            };
+        }
     }
 }
 
