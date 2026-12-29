@@ -8,3 +8,7 @@ repository.workspace = true
 description = "Core zero-dependency affine term structure models (ACM, JSZ, Vasicek, CIR) in pure base Rust."
 
 [dependencies]
+
+[[example]]
+name = "phd_replication"
+path = "../../examples/phd_replication.rs"
