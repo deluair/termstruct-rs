@@ -227,6 +227,75 @@ fn main() -> Result<(), TermstructError> {
 
 ---
 
+## Python, R & Stata Wrappers (Zero Extra Crates)
+
+Economics and finance researchers can call the compiled `termstruct` binary (`crates/termstruct-cli`) directly from Python, R, or Stata with zero FFI crates (no PyO3, extendr, or SSC packages). Build the binary once with `cargo build --release`; each wrapper auto-discovers `termstruct` via `TERMSTRUCT_BIN`, `$CARGO_TARGET_DIR/release`, `target/release`, `~/.cargo/bin`, or `PATH`.
+
+| Language | Wrapper File | Input Marshaling | Return Object |
+|---|---|---|---|
+| **Python** | [`wrappers/python/termstruct_py.py`](wrappers/python/termstruct_py.py) | CSV path, 2D NumPy array, `pandas.DataFrame`, or `dict` -> temp CSV | `TermstructResult` (`dict` + attribute access) with NumPy `ndarray` fields |
+| **R** | [`wrappers/r/termstruct.R`](wrappers/r/termstruct.R) | CSV path, `data.frame`/`data.table`, or matrix -> `data.table::fwrite` | Tidy S3 `termstruct_fit` list with `$parameters`, `$wald_tests`, `$glance`, `$summary_table` |
+| **Stata** | [`wrappers/stata/termstruct.ado`](wrappers/stata/termstruct.ado) | `varlist [if] [in]` -> Mata temp CSV or `using file.csv` via `shell` | Full `e()` estimation results (`e(b)`, scalars, matrices) mirrored to `r()` |
+
+### Python
+
+```python
+import sys, numpy as np
+sys.path.insert(0, "wrappers/python")
+import termstruct_py as ts
+
+# Directly from CSV or in-memory NumPy array / pandas DataFrame
+acm = ts.estimate_acm("benchmarks/data/parity.csv", factors=5, bootstrap=200)
+print(acm.summary())
+print(acm.lambda_0.shape, acm.phi.shape)  # (5,), (5, 5) NumPy ndarrays
+
+yields = np.loadtxt("benchmarks/data/parity.csv", delimiter=",", skiprows=1, usecols=range(1, 11))
+jsz = ts.estimate_jsz(yields, maturities=range(1, 11), factors=3)
+```
+
+Verify the embedded doctests and round-trip example:
+
+```bash
+python3 -m doctest -v wrappers/python/termstruct_py.py
+python3 wrappers/python/termstruct_py.py
+```
+
+### R
+
+```r
+source("wrappers/r/termstruct.R")
+
+# CSV path or in-memory data.frame / data.table (marshaled via data.table::fwrite)
+fit_acm <- termstruct_acm("benchmarks/data/parity.csv", factors = 5L)
+print(fit_acm)          # tidy parameters + Wald tests
+fit_acm$glance          # 1-row fit summary data.frame
+
+panel <- data.table::fread("benchmarks/data/parity.csv")
+fit_all <- termstruct_all(panel)
+fit_all$summary_table   # 4-model comparison data.frame
+```
+
+### Stata
+
+```stata
+adopath ++ "wrappers/stata"
+
+* Option A: Estimate directly on a CSV file
+termstruct using "benchmarks/data/parity.csv", model(acm) format(wide) factors(5)
+display e(yield_rmse_bps) e(wald_joint) e(last_max_tp)
+display r(yield_rmse_bps) r(wald_joint)
+
+* Option B: Estimate on in-memory Stata variables (marshaled via temp CSV + shell)
+import delimited using "benchmarks/data/parity.csv", clear varnames(1) asdouble
+termstruct v2-v11, model(cir) date(date) ///
+    maturities(1 2 3 4 5 6 7 8 9 10) enforcefeller
+ereturn list
+matrix list e(b)
+display e(ll) e(feller_ratio) r(yield_rmse_bps)
+```
+
+---
+
 ## Numerical Parity & Verification
 
 ### Cross-Host & Cross-Engine ACM Parity on `scale.csv` (`4,000 × 10`, from `benchmarks/results.json`)
